@@ -897,6 +897,12 @@ bossQuestByArea = j.bossQuestByArea,
         val stNow = runCatching { AgentApi.labStatusLite() }.getOrNull()
         val curGuild = stNow?.optInt("guildId", -1) ?: -1
         val curDiff = stNow?.optInt("difficulty", -1) ?: -1
+        // ★起点/半路（2026-12-02 用户）：与"合格"是两个口径 ——
+        //   起点 = 还停在 10101（第一个节点）且状态是 NONE(0)/SUMMON_UNIT(1)，一个节点都没消费；
+        //   其它一律算半路局。半路局**不撤退**：判定照旧按整图，进图后从当前页面继续（见 caller）。
+        val curBlock = stNow?.optInt("blockId", -1) ?: -1
+        val curStatus = stNow?.optInt("statusType", -1) ?: -1
+        val atStart = curBlock == 10101 && (curStatus == 0 || curStatus == 1)
         if (curGuild > 0 && curGuild != cfg.guildId) {
             AppState.addLog(
                 "局内刷开局：当前这局是「${GUILD_CN[curGuild] ?: curGuild}」≠ 目标「" +
@@ -923,7 +929,14 @@ bossQuestByArea = j.bossQuestByArea,
         }
         val j = nodes?.let { RerollJudge.judge(it, cfg) }
         if (j?.ok == true) {
-            AppState.addLog("局内刷开局：当前这局合格（${j.summary}）→ 不用管，直接沿用/继续推进")
+            // ★半路局也**照常沿用**（2026-12-02 用户："本局合格"和"已经走到半路"是两回事）：
+            //   判定用整张图不变；这里只把"是不是站在起点"标出来，日志一眼能分清。
+            //   ⇒ caller 拿到 true 后**不许再走"进迷宫"导航**，直接把当前页面交给 MazeLoop。
+            AppState.addLog(
+                "局内刷开局：当前这局合格（${j.summary}）→ " +
+                    (if (atStart) "起点局（B10101）" else "半路局（当前 B$curBlock，已走过节点）") +
+                    "，直接沿用、从当前页面继续",
+            )
             RerollState.result = RerollResult.Success(
                 enterId = 0L,
                 // ★填**实际读到的**（校验已通过，正常情况下与配置一致；读不到才回落到配置）
@@ -936,6 +949,7 @@ bossQuestByArea = j.bossQuestByArea,
                 actual = j.actual,
                 theory = j.theory,
                 summary = j.summary,
+                atStart = atStart,
             )
             OverlayStatus.setState("沿用当前局 ✓")
             return true

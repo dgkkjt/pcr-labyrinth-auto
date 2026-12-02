@@ -826,8 +826,14 @@ class AutoForegroundService : Service() {
                 // ★窗口到此为止：后面 MazeLoop 看门狗 kill 之后是要靠注入器把游戏拉起来的
                 GameProcess.endExternalOp()
                 OverlayStatus.setFloor("进入迷宫中")
-                if (Navigator.currentViewId() != 264) {
-                    // 极少见（刷完却不在迷宫地图上）→ 按老路再进一次
+                // ★★2026-12-02（用户）：**沿用/继承已有局时绝不能再走"进迷宫"导航**。
+                //   半路局可能停在编队页/事件页/商店/三选一/战斗中 —— 回地图只是"看一眼"，
+                //   状态不会变（反而会搅乱），正确做法是直接把当前页交给 MazeLoop：
+                //   该编组就编组、该选事件就选事件、该买就买、战斗里就只等。
+                //   只有真的不在局里（top/首页/标题，如 enter 成功但页面被打回）才重进一次。
+                val vidNow = Navigator.currentViewId()
+                val inRun = Navigator.isLabyrinthView(vidNow) || vidNow == 29   // 29 = BATTLE
+                if (!inRun) {
                     if (!enterMazeWithRetry(input)) return false
                 }
                 inMaze = true

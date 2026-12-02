@@ -373,6 +373,11 @@ object MazeLoop {
         // ★本局状态清零（2026-10-19 修）：这两个是单例字段，跨局残留 ⇒ "撤退重跑"开的新局
         //   在同一失败页从 4/3 起步、一失败就再触发撤退（实测 19:51/19:52 连续 4/3、5/3 死循环）
         nodeFailed.clear()
+        triedByBlock.clear()
+        lastStartedTeam = null
+        pendingRetry = false
+        partyAttempt = 0
+        partyAttemptKey = null
         manualTeamNodes.clear()
         stopReason = null                    // ★本局停手原因从头记（悬浮窗提示用）
         scoreChaseChecked = false            // ★凹分检测：每局重置（新局重新查一次）
@@ -431,6 +436,7 @@ object MazeLoop {
         frontNullRounds = 0                          // 前台读空计数（见 [FRONT_NULL_MAX]）
         switchArmed = false                          // 切屏保护每局重新按阶段开启（见字段注释）
         evSnapId = null                              // 事件效果快照（跨局必须清，见 [settleEventDiff]）
+        evPreviewFact = null; evPreviewFactNode = null   // ★事件战斗预览页用的事实（跨局必须清）
         relicChoiceTries.clear()
         movePostedAt.clear()                    // ★跨局清空：节点编号复用（下一局又到 10101），60s 去重不能跨局
         TapCheck.clearDedupe()                  // ★跨局清空通信直调去重表（同 key 不能挡下一局）
@@ -569,8 +575,8 @@ object MazeLoop {
         val pageRounds = HashMap<String, Int>() // PC: disp_rounds：本页已过的轮数（换页清零，弹窗节流用）
         val waitSaid = HashSet<String>()        // PC: _WAIT_SAID(491)："只等不点"每个状态只说一次
         val stallDiag = HashSet<String>()       // ★"页面停但帧在涨"的取证去重（换页清空；只打日志、不动作）
-        val stallCacheFix = HashSet<String>()   // ★盲读中间档：现场停 ≥150s 清一次 agent 读缓存（换页清空）
-        val stallBlindHeal = HashSet<String>()  // ★盲读兜底：现场停 ≥300s 请求自愈重启（换页清空）
+        val stallCacheFix = HashSet<String>()   // ★盲读中间档：现场停 ≥STALL_CACHE_MS 清一次 agent 读缓存（换页清空）
+        val stallBlindHeal = HashSet<String>()  // ★盲读兜底：现场停 ≥STALL_BLIND_HEAL_MS 请求自愈重启（换页清空）
         var idle = 0                            // PC: idle：连续"无有效动作"的轮数（弹窗兜底闸门用）
         stopRequested = false                   // handler 判定"卡死了"→ 请求收工（字段见类底部）
         lastPickedSig = null
@@ -728,7 +734,7 @@ object MazeLoop {
                     // ★不设次数上限（用户 2026-10-16）：只要还判定为"游戏卡死"就一直自愈重启，
                     //   直到这一局跑完；退出靠 前台切走 / 手动停止 / agent 彻底不回来（见 recoverAfterRestart）。
                     stuckRestarts++
-                    AppState.addLog("⚠ $why → 判定游戏卡死，自愈重启游戏（本局第 $stuckRestarts 次）")
+                    AppState.addLog("⚠ $why → 自愈重启游戏（本局第 $stuckRestarts 次）")
                     dumpStuckDiag(null)                 // 先取证（杀掉就取不到了）
                     GameProcess.kill()                  // 注入循环会按 autoRecover 重新调起+重注
                     lastTag = null                      // 回来当"新现场"重新起算
@@ -868,6 +874,8 @@ object MazeLoop {
                 tries.clear()                  // PC 6015：换节点/状态 → 各 handler 的尝试次数清零
                 pageRounds.clear()             // 换页 → 本页轮数清零（弹窗节流从头数）
                 stallDiag.clear()              // 换页 → "停顿取证"去重也清零
+                stallCacheFix.clear()          // 换页 → 盲读两级自愈的去重一起清零（同一页面再次停住要能再自愈一次）
+                stallBlindHeal.clear()
                 noPlanTries.clear()            // 换页 → "编组页算不出目标"计数也清零
                 dlgOpenMiss = null             // 换页 → dialog 空查缓存清零（新页顶框不同）
                 // ★有意偏差 1（见类注释）：没搬的 handler 没有动作，换页打一行"现场"
@@ -1603,6 +1611,18 @@ object MazeLoop {
     private const val RESULT_DIAG_GAP_MS = 15_000L
     private const val RESULT_DIAG_MAX = 2
 
+    /** ★战斗中「返回标题」弹窗（2026-12-02 实证：0.7.30 在节点40301 死等 4h36m）：
+     *  客户端连不上战斗/登录态失效时会盖一层 `DialogCommonSmall`，中间只有一颗「返回标题」——
+     *  真战斗/结算页永远不会出现这颗按钮，所以它 = 这场战斗已经废了。
+     *  处置：按钮**重读**节流 [BATTLE_DEAD_READ_MS]（`labDlgBtn` 轻读几十 ms）；持续
+     *  [BATTLE_DEAD_WAIT_MS] 仍在 ⇒ 请求自愈（杀进程→重登→回迷宫），不在战斗页上乱点任何按钮。 */
+    private const val BATTLE_DEAD_READ_MS = 2_000L
+    private const val BATTLE_DEAD_WAIT_MS = 60_000L
+
+    /** ★盲兜底（连同上面两级）：战斗页被 `DialogCommon*` 盖住这么久、连按钮文字都读不到 ⇒ 也判废局。
+     *  设得比 [BATTLE_DEAD_WAIT_MS] 宽得多，只用来兜"标签读不到"的极端情况，正常路径轮不到它。 */
+    private const val BATTLE_DEAD_BLIND_MS = 300_000L
+
     /** ★探测**占空比**闸门（2026-10-16 二次改，事故复盘）：单次探测 ≥ 这个耗时(ms) 时，下一次探测推迟到
      *  "探测耗时之后"再开始（保证 扫描时间 ≤ 空闲时间，最坏 ≈50% 占空比）。
      *  ⚠为什么必须加：全树宽模式实测**一次 6s**（19:46 日志 `本次探测 6087ms`）。若在战斗中不受限地
@@ -2049,6 +2069,29 @@ object MazeLoop {
     private val nodeFailed = HashMap<String, Int>()
 
     /**
+     * ★2026-12-02（用户反馈"失败连续 3 次不换人"）：本局**各节点已经打过的那几套队伍**（按 blockId 分键）。
+     * 失败重编时用它保证"下一次一定换人"（见 [com.lmj.labyrinthauto.logic.party.PartyPlan.partyPlan] 的 avoid）。
+     */
+    private val triedByBlock = HashMap<String, MutableList<Set<Int>>>()
+
+    /** 最近一次点「战斗开始」用的那套队 —— 失败重编时**不依赖 nodeKey** 的兜底（一定是刚输的那套） */
+    private var lastStartedTeam: Set<Int>? = null
+
+    /** ★2026-12-02：刚在失败页点过「重新挑战」⇒ 下次进编组页一定是"失败重编"（不看 nodeKey 也知道） */
+    private var pendingRetry = false
+
+    /**
+     * ★2026-12-02：本次进编组页时"本节点失败过几次"——**在预览页（大地图状态，nodeKey 一定准）算好**，
+     * 编组页直接用它，不再自己按当时的页面快照重新查 `nodeFailed`。
+     * （实测 0.7.30：预览页算出了「备选队#2」，进编组页却一行编辑都没有、直接开打 ——
+     *   怀疑编组页那次 `nodeKey` 取不到 area/blockId，查表得 0 ⇒ 又回到第 1 队。）
+     */
+    private var partyAttempt = 0
+
+    /** [partyAttempt] 对应的节点钥匙（只在同一个节点上才认，避免串到别的节点） */
+    private var partyAttemptKey: String? = null
+
+    /**
      * ★Boss 开打时刻（nodeKey → epoch ms）。
      *
      * Boss 页三队都编好后，点最后一队的「决定」**就已经开打了**，但树上会残留一个**空的**
@@ -2431,6 +2474,20 @@ object MazeLoop {
 
     /** 本场是否已"找到并点过"结算按钮（找到后就不再打"近失"取证，免得页面翻走后误报） */
     private var battleBtnSaid = false
+
+    /** ★战斗中「返回标题」断线弹窗：首次认出它的时刻（0=当前没有；弹窗消失/换场即复位）
+     *  —— 登录态/战斗连接异常时客户端会盖一层「返回标题」，这场战斗永远打不完，必须自愈（见 [battleTick]） */
+    private var battleDeadAt = 0L
+
+    /** 上面那颗弹窗按钮的**重读节流**时刻（`labDlgBtn` 轻读，几十 ms；每 2s 一次足够） */
+    private var battleDeadReadAt = 0L
+
+    /** ★盲兜底：战斗页从什么时候开始一直被 `DialogCommon*` 盖住（**不管按钮文字读没读到**）。
+     *  真战斗/结算页不会有通用弹窗长驻 ⇒ 盖满 [BATTLE_DEAD_BLIND_MS] 也判废局（防"标签读不到⇒永远不自愈"） */
+    private var battleCoverAt = 0L
+
+    /** 本场"认出返回标题弹窗"只打一行日志 */
+    private var battleDeadSaid = false
 
     /** 固定路径最近一次的失败原因（去重，避免每拍刷屏） */
     private var lastPathErr = ""
@@ -3042,6 +3099,8 @@ object MazeLoop {
      *   再把「印记数」单独算出来写进日志/探针（见 [FIXED_PARTNER_UNITS]）。
      *
      * 斗技场（1105/1109/1113/1117）不拍快照：它们后面就是战斗，战斗收益会和事件收益混在一起。
+     * ★2026-12-02 用户硬性规则：这类事件的判定点是**战斗开始前的预览页**，不是事件结束后
+     *   ⇒ 事实在 [observeEventResult]（选完卡那一刻）就备好，交给 [logicExPreviewCheck] 判（见 [evPreviewFact]）。
      */
     private val EVENT_DIFF_IGNORE = setOf(1105, 1109, 1113, 1117)
 
@@ -3080,6 +3139,16 @@ object MazeLoop {
     private var evSnapRelicIds: List<String> = emptyList()
     /** 本次事件演出页读到的 eventResultId（结算日志带上，结果 id ↔ 分支 ↔ 实际增量 才能对上） */
     private var evRid: Int? = null
+
+    /**
+     * ★2026-12-02（用户硬性规则）：魔物竞技场（[EVENT_DIFF_IGNORE] 这族）的判定点在**战斗开始前的预览页**，
+     *   不是事件结束后。事件页选完卡、`eventResultId` 一读到就在这里备好事实（[observeEventResult]），
+     *   由 [logicExPreviewCheck] 带进引擎判（含「停止运行」）；判完即清，事件结束那次不补判。
+     */
+    private var evPreviewFact: LogicRule.EventFact? = null
+
+    /** [evPreviewFact] 所属节点（`area:blockId`）—— 只认同一个节点，防止串到别的战斗 */
+    private var evPreviewFactNode: String? = null
 
     /**
      * 一次持有量快照：角色数 / 遗物件数 / 角色 id 集合 / **遗物 id 列表**（读不到 = -1 / 空集）。
@@ -3135,8 +3204,11 @@ object MazeLoop {
         return nm.ifBlank { uid.toString() }
     }
 
-    /** 事件页第一次出现时拍快照（斗技场跳过，见 [EVENT_DIFF_IGNORE]） */
+    /** 事件页第一次出现时拍快照（斗技场跳过，见 [EVENT_DIFF_IGNORE]；它的事实走 [evPreviewFact]） */
     private suspend fun snapshotEvent(id: Int?) {
+        // ★新事件开始 ⇒ 上一个事件为预览页备的事实作废
+        evPreviewFact = null
+        evPreviewFactNode = null
         if (id != null && id in EVENT_DIFF_IGNORE) return
         val s = labSnap()
         evSnapId = id
@@ -3148,6 +3220,9 @@ object MazeLoop {
 
     /** 结算上一个事件的效果差（只写日志）：切到下一个事件、或回到地图时调 */
     private suspend fun settleEventDiff(nextEventId: Int?, why: String) {
+        // ★事件收尾 ⇒ 预览页备用的事实作废（魔物竞技场这类不看事件结束，见 [evPreviewFact]）
+        evPreviewFact = null
+        evPreviewFactNode = null
         val id = evSnapId ?: return
         evSnapId = null
         val s = labSnap()
@@ -3254,6 +3329,21 @@ object MazeLoop {
         val eff = (x?.opt("effectNum") as? Number)?.toInt()
         // ★记下来给 [settleEventDiff] 用：结算那一行要能对上「走了哪个分支 → 实际给了什么」
         if (erid != null && erid > 0) evRid = erid
+        // ★★2026-12-02（用户硬性规则）：魔物竞技场这类"选卡 → 打一场"的事件，判定点在**战斗开始前的
+        //   预览页**，不是事件结束后 —— 而事件结束时它们连快照都不拍（[EVENT_DIFF_IGNORE]），
+        //   所以事实只能在这里（选完卡、eventResultId 刚读到）备好，交给 [logicExPreviewCheck]。
+        evPreviewFact = null
+        evPreviewFactNode = null
+        val ridNow = erid?.takeIf { it > 0 }
+        val h = ridNow?.let { EventResult.hitOf(it) }
+        if (h != null && ridNow != null && h.eid in EVENT_DIFF_IGNORE) {
+            evPreviewFact = LogicRule.EventFact(h.eid, ridNow, h.slot, null)
+            evPreviewFactNode = "${(st.opt("area") as? Number)?.toInt() ?: -1}:${st.optString("blockId", "")}"
+            AppState.addLog(
+                "凹分条件 2（逻辑）：事件${h.eid} 卡${h.slot} 的结果已读到 → 判定点=战斗预览页" +
+                    "（节点${jStr(st, "blockId")}）",
+            )
+        }
         val decoded = erid?.let { EventResult.describe(it) } ?: "（结果表里没有这个 id）"
         AppState.addLog(
             "事件结果观测（块${jStr(st, "blockId")} eventId=$eidRaw eventResultId=$erid effectNum=$eff）：$decoded",
@@ -3467,15 +3557,38 @@ object MazeLoop {
     }
 
     /**
+     * 取"本节点选完卡时备好的事件事实"（[evPreviewFact]）：只认同一节点；事件页那一刻 area 万一是 -1，
+     * 就按 blockId 认（blockId 在小地图里带区前缀，不会撞）。
+     */
+    private fun previewFactFor(area: Int, blockId: String): LogicRule.EventFact? {
+        val f = evPreviewFact ?: return null
+        val k = evPreviewFactNode ?: return null
+        val i = k.indexOf(':')
+        if (i < 0 || k.substring(i + 1) != blockId) return null
+        val a = k.substring(0, i).toIntOrNull() ?: -1
+        return if (a < 0 || a == area) f else null
+    }
+
+    /**
      * 逻辑模式 fire 的**公共核**：按 nodeKey 去重置位 → 用主引擎跑**全部规则**（含改 token）→
-     * 清事件事实 → 写穿落盘。两个判定时点（EX 预览页 / 回地图）都走这里，因此同一节点只 fire 一次：
+     * 清事件事实 → 写穿落盘。两个判定时点（战斗预览页 / 回地图）都走这里，因此同一节点只 fire 一次：
      * ★2026-11-29 用户口径：EX 战斗（含事件里的 EX）在预览页判定后，**回地图那次不再判**。
+     * ★2026-12-02 用户硬性规则：魔物竞技场这类事件的判定点就是**战斗开始前的预览页** ——
+     *   事实由 [evPreviewFact] 在选完卡时备好、走 [extra] 传进来（不进 [nodeEventFacts]，
+     *   因为这类事件结束后不补判）。
      *
      * @param exEnemy 当前 EX 敌人 unitId（0 = 非 EX 预览页；只有 ExEnemyAtom 会用到，其他规则不受影响）
+     * @param extra   只在本次判定里合并进去的事件事实（不写字段）
      */
-    private fun logicFireCore(area: Int, nodeKey: String, exEnemy: Int): List<LogicRule.Fired> {
+    private fun logicFireCore(
+        area: Int,
+        nodeKey: String,
+        exEnemy: Int,
+        extra: List<LogicRule.EventFact> = emptyList(),
+    ): List<LogicRule.Fired> {
         logicFiredNode = nodeKey
-        val fired = logicEngine.fire(LogicRule.Ctx(area, nodeEventFacts, exEnemy))
+        val facts = if (extra.isEmpty()) nodeEventFacts else nodeEventFacts + extra
+        val fired = logicEngine.fire(LogicRule.Ctx(area, facts, exEnemy))
         nodeEventFacts.clear()
         if (logicEnterId > 0L && appCtx != null) {
             LogicTokenStore.save(appCtx!!, logicEnterId, logicEngine.tokens, logicFiredNode ?: "")
@@ -3484,11 +3597,15 @@ object MazeLoop {
     }
 
     /**
-     * ★凹分条件 2 逻辑模式·**EX 敌人预览页时点**（2026-11-29 用户）：与"回地图"同级的**完整判定**——
-     * 读到 questId 命中 EX 档时，用主引擎跑**全部规则**、token 真写回；命中「撤退」⇒ 当场按
-     * 「失败 3 次」同款方式撤退（[MazeRetreat.request]，本局作废不消耗次数）；命中「停止运行」
-     * ⇒ 置 [runEndRequested]，不撤退、不开战，整轮按正常结束收尾。
-     * 因为与回地图共用 [logicFiredNode] 去重，事件里的 EX 战斗在预览页判完后，本次事件后不再判。
+     * ★凹分条件 2 逻辑模式·**战斗预览页时点**（2026-11-29 / 2026-12-02 用户）：与"回地图"同级的**完整判定**——
+     * ①读到 questId 命中 EX 档时判（EX 敌人条件要用）；
+     * ②★魔物竞技场这类"选卡 → 打一场"的事件，**先看是不是它**：判定点就是**战斗开始前的预览页**，
+     *   不是事件结束后（用户硬性规则）。事实在选完卡时就备好了（[evPreviewFact]），所以哪怕这一场
+     *   不是 EX 档（普通/困难），也在预览页判（[exEnemy]=0，事件条件照常成立）。
+     *
+     * 命中「撤退」⇒ 当场按「失败 3 次」同款方式撤退（[MazeRetreat.request]，本局作废不消耗次数）；
+     * 命中「停止运行」⇒ 置 [runEndRequested]，不撤退、不开战，整轮按正常结束收尾。
+     * 与回地图共用 [logicFiredNode] 去重 ⇒ 预览页判过（无论有无命中）本次事件后不再判。
      *
      * @return true = 已触发撤退或停止运行，调用方（[handleQuestDetail]）应立即 return 不再点「挑战」
      */
@@ -3505,34 +3622,55 @@ object MazeLoop {
         }
         val qid = st.opt("questId")?.toString()?.toIntOrNull() ?: 0
         val exEnemy = LogicRule.ExEnemyCatalog.enemyOfQuest(qid)
-        if (exEnemy <= 0) return false       // 不是 EX 格：不占坑，回地图那次照常 fire
 
         val area = (st.opt("area") as? Number)?.toInt() ?: -1
         val blockId = st.optString("blockId", "")
         val nodeKey = "$area:$blockId"
-        if (nodeKey == logicFiredNode) return false
+        // ★★2026-12-02（用户硬性规则）：魔物竞技场这类事件的判定点 = 战斗开始前的预览页。
+        //   选完卡时事实已备好（[evPreviewFact]，按节点校验），这里带进引擎判 —— 不再等事件结束。
+        val evFact = previewFactFor(area, blockId)
+        // 既不是 EX 格、也不是刚选完卡的事件战斗 ⇒ 不是判定点（回地图那次照常 fire）
+        if (exEnemy <= 0 && evFact == null) return false
+        if (nodeKey == logicFiredNode) {
+            evPreviewFact = null; evPreviewFactNode = null
+            return false
+        }
         logicRestoreIfNeeded(ctx, st)
-        if (nodeKey == logicFiredNode) return false   // 续局恢复后可能读回已 fire 节点
+        if (nodeKey == logicFiredNode) {          // 续局恢复后可能读回已 fire 节点
+            evPreviewFact = null; evPreviewFactNode = null
+            return false
+        }
 
-        val fired = logicFireCore(area, nodeKey, exEnemy)
-        val where = "EX预览 questId=$qid 敌人=$exEnemy（节点${blockId} 层数$area）"
+        val fired = logicFireCore(area, nodeKey, exEnemy, listOfNotNull(evFact))
+        // ★判定已发生（无论有无命中）⇒ 事实作废：事件结束（回地图）那次不再补判（用户硬性规则）
+        evPreviewFact = null
+        evPreviewFactNode = null
+        val tagName = if (evFact != null) "事件战斗预览" else "EX预览"
+        val where = buildString {
+            append(tagName).append(" questId=").append(qid)
+            if (exEnemy > 0) append(" 敌人=").append(exEnemy)
+            evFact?.let { append(" eventId=").append(it.eid).append(" 卡").append(it.slot) }
+            append("（节点").append(blockId).append(" 层数").append(area).append("）")
+        }
         if (fired.isEmpty()) {
-            AppState.addLog("凹分条件 2（逻辑·EX预览）：$where 无命中 ｜ ${logicEngine.tokensState()}")
+            AppState.addLog("凹分条件 2（逻辑·$tagName）：$where 无命中 ｜ ${logicEngine.tokensState()}")
             return false
         }
         AppState.addLog(
-            "凹分条件 2（逻辑·EX预览）：$where：" +
+            "凹分条件 2（逻辑·$tagName）：$where：" +
                 fired.joinToString("；") { it.log } + "｜${logicEngine.tokensState()}",
         )
         val last = fired.last()
         if (last.act is LogicRule.Act.RunEnd) {
-            requestRunEnd("逻辑模式·EX预览：${last.log}（$where）")
+            requestRunEnd("逻辑模式·$tagName：${last.log}（$where）")
             return true
         }
         if (last.act !is LogicRule.Act.Retreat) return false   // 只修改标记：继续开战，标记已落盘
-        val detail = "逻辑模式·EX预览：${last.log}（$where）"
-        AppState.addLog("凹分条件 2（逻辑·EX预览）：$detail → 撤退")
-        MazeRetreat.request(input, ctx, MazeRetreat.Reason.EX_RULE, detail)
+        val detail = "逻辑模式·$tagName：${last.log}（$where）"
+        AppState.addLog("凹分条件 2（逻辑·$tagName）：$detail → 撤退")
+        // 事件条件命中 ⇒ 用事件口径；纯 EX 敌人条件 ⇒ EX 口径（日志/归档标签更准）
+        val reason = if (evFact != null) MazeRetreat.Reason.EVENT_RULE else MazeRetreat.Reason.EX_RULE
+        MazeRetreat.request(input, ctx, reason, detail)
         return true
     }
 
@@ -6158,8 +6296,18 @@ object MazeLoop {
         //   （分派读里没有 questId ⇒ 这里补读一次，~0ms）。
         fillIds(st)
         // ★2026-11-19（用户）：把**失败次数**传下去 —— 第 2/3 次尝试会换成排名第 2/3 的备选队
-        val _nf = nodeFailed[nodeKey(st)] ?: 0
-        val plan = PartyPlan.partyPlan(st, pt, ctx, failed = _nf > 0, attempt = _nf)
+        // ★2026-12-02：优先用**预览页算好的** `partyAttempt`（那里的 nodeKey 一定准），再与本页查到的取大；
+        //   同时把"已打过的队伍"传下去 ⇒ 目标与已打过的那套相同就自动换下一套。
+        val nkNow = nodeKey(st)
+        val _nf = maxOf(
+            (if (partyAttemptKey == nkNow) partyAttempt else 0),
+            nodeFailed[nkNow] ?: 0,
+            if (pendingRetry) 1 else 0,
+        )
+        val plan = PartyPlan.partyPlan(
+            st, pt, ctx, failed = _nf > 0, attempt = _nf,
+            avoid = avoidTeams(st),
+        )
         val _planMs = SystemClock.elapsedRealtime() - _tPlan
         // ★★"进编组页 → 算出目标队伍"的分段耗时（2026-11-07 用户："这段中间可能有些地方慢"）。
         //   这几段**加起来**才是用户体感的"进页到出决策"的等待；算法本身只占 `_planMs`。
@@ -6301,7 +6449,7 @@ object MazeLoop {
             curN = plan.cur.size,
             dic = dic,
             nsp = pt.opt("nowSelectParty"),
-            failed = (nodeFailed[nk] ?: 0) > 0,
+            failed = _nf > 0,
             already = !(partyTeams[nk]?.isEmpty() ?: true),
             size = PartyPlan.LAB_PARTY_SIZE,
             maxParties = PartyPlan.LAB_BOSS_FILL_PARTIES,
@@ -6764,13 +6912,20 @@ object MazeLoop {
                 val dec = bt.optJSONObject("decide")
                     // ★要不要编后备队（5 层 Boss 默认编满 3 队 / 失败过也要补队）：
                     //   true ⇒ 切到队伍2/3 后**要接着编那一队**；false ⇒ 那两队空着也合法，一路点到底。
-                    val needBackup = (nodeFailed[nodeKey(st)] ?: 0) > 0 || fillAll
+                    val needBackup = _nf > 0 || fillAll
                 if (dec != null && dec.opt("x") != null) {
                     // ★这一队算确认了 → 记下来（下一队缩池的兜底；`already` 判据也用它）
                     if (plan.done && plan.target.isNotEmpty()) {
                         val lst = partyTeams.getOrPut(key) { mutableListOf() }
                         val t = plan.target.sorted()
                         if (t !in lst) lst.add(t)
+                        // ★2026-12-02：记下"这套队已经打过" ⇒ 失败重编时不会再选回同一套
+                        //   （用户反馈：连着 3 次都是同一队，白输）
+                        val set = plan.target.toSet()
+                        val tl = triedByBlock.getOrPut(blockKey(st)) { mutableListOf() }
+                        if (set !in tl) tl.add(set)
+                        lastStartedTeam = set
+                        pendingRetry = false
                     }
                     weStartedFight.add(key)                  // 记"这局是我们点的战斗开始"
                     if (bossAdv) {
@@ -8181,8 +8336,17 @@ object MazeLoop {
                 fillIds(st)
                 preTeamJob = teamScope.async {
                     // ★2026-11-19：把失败次数一起给出去 —— 失败重编时预计算就直接算"该用的那一队"
-                    val _nfPre = nodeFailed[nodeKey(st)] ?: 0
-                    PartyPlan.precompute(preCtx, st, _nfPre > 0, _nfPre)
+                    val _nfPre = maxOf(
+                        nodeFailed[nodeKey(st)] ?: 0,
+                        if (pendingRetry) 1 else 0,
+                    )
+                    // ★2026-12-02：这里（预览页）的 nodeKey 一定准 ⇒ 顺手记下本次尝试次数给编组页用，
+                    //   并把"已经打过的队伍"传下去 ⇒ 预计算的结果 = 编组页最终会用的那一队。
+                    partyAttempt = _nfPre
+                    partyAttemptKey = nodeKey(st)
+                    PartyPlan.precompute(
+                        preCtx, st, _nfPre > 0, _nfPre, avoidTeams(st),
+                    )
                 }
             }
             // ★2026-11-13（用户）：战斗节点采样（普通战 / EX 战，**不含 Boss**）——{节点编号, 关卡(敌人组)编号}
@@ -8267,6 +8431,25 @@ object MazeLoop {
         val b = (st.opt("blockId") as? Number)?.toInt() ?: -1
         val a = (st.opt("area") as? Number)?.toInt() ?: -1
         return "$a/$b"
+    }
+
+    /**
+     * ★2026-12-02：节点钥匙的**退化版**（只用 blockId）—— 用来记"这个节点打过哪几套队"。
+     * 用它是为了不重蹈 0.7.30 的覆辙：编组页那次读到的 state 可能取不到 area，
+     * `nodeKey` 就变成 `-1/10502` 而查不到失败次数。blockId 是页面上真实存在的格子号（日志里也打它）。
+     */
+    private fun blockKey(st: JSONObject): String =
+        (st.opt("blockId") as? Number)?.toInt()?.toString() ?: "?"
+
+    /**
+     * ★2026-12-02：失败重编时要**避开**的队伍 = 本节点已经打过的 + 刚输掉的那套
+     * （后者不依赖任何节点钥匙 ⇒ 即使编组页读到的 area/blockId 有偏差，也一定不会重复同一队）。
+     */
+    private fun avoidTeams(st: JSONObject): List<Set<Int>> {
+        val out = LinkedHashSet<Set<Int>>()
+        triedByBlock[blockKey(st)]?.let { out.addAll(it) }
+        if (pendingRetry) lastStartedTeam?.let { out.add(it) }
+        return out.toList()
     }
 
     /**
@@ -8355,6 +8538,8 @@ object MazeLoop {
         val k = nodeKey(st)
         val n = (nodeFailed[k] ?: 0) + 1
         nodeFailed[k] = n
+        // ★2026-12-02：失败后回编组页一定是"重编"（编组页的 nodeKey 读偏也照样换队）
+        pendingRetry = true
         // ★这一场打完了 ⇒ 清掉「Boss 已开打」标记（否则重挑战回到预览页会被跳过）
         bossOpenedAt.remove(k)
         AppState.addLog("⚠ 战斗失败 $n/3（节点 ${jStr(st, "blockId")}；「${fail.optString("text")}」）")
@@ -9258,6 +9443,25 @@ object MazeLoop {
     }
 
     /**
+     * 战斗中「返回标题」弹窗判定（只读，2026-12-02）。
+     *
+     * 用在 [battleTick]：战斗页上压着 `DialogCommon*` 时，看它那颗按钮的**标签文字**是不是「返回标题」。
+     * ★真战斗/结算页不会有这颗按钮（结算页是「下一步/重新挑战」）⇒ 命中即登录态/战斗连接异常。
+     * ★只扫 `dialog`（DialogArea 子树）：`battle` 根实测 5~8s、`null` 全树更慢，都会把游戏读卡
+     *   （2026-10-17 / 2026-08-58 两次卡死都是拿战斗画布当根扫出来的）。
+     */
+    private suspend fun battleDeadDialog(): Boolean {
+        val list = AgentApi.findTextIn("Button|Btn", "dialog", 20, null) ?: return false
+        for (i in 0 until list.length()) {
+            val t = list.opt(i) as? JSONObject ?: continue
+            val raw = t.opt("text")
+            if (raw == null || raw === JSONObject.NULL) continue
+            if (raw.toString().contains("返回标题")) return true
+        }
+        return false
+    }
+
+    /**
      * PC `_battle_result_btns`(5040)：结算页**屏幕最底部那两颗** → (win, fail)，都没有 = (null, null)。
      * ★胜/负**同一处看**（用户 2026-10-12）：一次查询把两颗都读回来，靠**标签**区分：
      * 「挑战/Retry」= 失败页「重新挑战」；「下一步/次へ」= 胜利页「下一步」。
@@ -9417,12 +9621,60 @@ object MazeLoop {
             battleWideUsed = 0                          // 全树扫描配额（每场重置）
             battleRes0 = 0L                             // ★本场"认出结算页"的起点（静置计时基准）
             resultProbeN = 0                            // 快速探测配额（每场重置）
+            battleDeadAt = 0L                           // 本场「返回标题」弹窗判定（见 [battleTick]）
+            battleDeadReadAt = 0L
+            battleCoverAt = 0L
+            battleDeadSaid = false
             AppState.addLog("进入战斗")
             if (nodeKey(st) !in weStartedFight) {
                 AppState.addLog("[!] 已进入战斗，但本脚本没点过「挑战」（游戏自己开的 / 上一场没结束）→ 本场不编队，只等结算")
             }
         }
         val now = SystemClock.elapsedRealtime()
+        // ★★战斗中盖着「返回标题」弹窗 = 登录态/战斗连接已经断了（2026-12-02 实证：0.7.30 在节点40301
+        //   死等 4h36m，弹窗只读到 `OneButtonBlue(639,496)「返回标题」`）。真战斗和结算页**永远不会有**
+        //   这颗按钮 ⇒ 命中即判定这一场已经废了，不在战斗页上乱点（战斗里从不点通用弹窗是铁律），
+        //   而是等 [BATTLE_DEAD_WAIT_MS] 确认没自己恢复后**请求自愈**（杀进程→重登→回迷宫，本局继续）。
+        //   ★为什么不用 `labDlgBtn` 的按钮名判：`OneButtonBlue` 太常见，必须看**标签文字**。
+        if (top.startsWith("DialogCommon")) {
+            if (battleCoverAt == 0L) battleCoverAt = now
+            if (now - battleDeadReadAt >= BATTLE_DEAD_READ_MS) {
+                battleDeadReadAt = now
+                val td0 = SystemClock.elapsedRealtime()
+                val dead = runCatching { battleDeadDialog() }.getOrDefault(false)
+                val cost = SystemClock.elapsedRealtime() - td0
+                if (cost >= PROBE_DUTY_MS) {
+                    heavyUntil = SystemClock.elapsedRealtime() + maxOf(cost * 4, HEAVY_GRACE_MS)
+                    heavyWhat = "战斗中弹窗按钮读取 ${cost}ms"
+                }
+                if (dead && battleDeadAt == 0L) {
+                    battleDeadAt = now
+                    if (!battleDeadSaid) {
+                        battleDeadSaid = true
+                        AppState.addLog(
+                            "⚠ 战斗中压着「返回标题」弹窗（顶框=$top）→ 这场战斗已经打不下去" +
+                                "（登录态/战斗连接异常）；等 ${BATTLE_DEAD_WAIT_MS / 1000}s 没恢复就自愈重启",
+                        )
+                    }
+                }
+            }
+            if (battleDeadAt > 0L && now - battleDeadAt >= BATTLE_DEAD_WAIT_MS) {
+                selfHealReason = "战斗中「返回标题」弹窗已 ${(now - battleDeadAt) / 1000}s 未变（登录态/战斗连接异常）"
+                return true
+            }
+            // ★盲兜底：文字读不到也不能无限等 —— 通用弹窗长驻这么久在战斗里是不可能的
+            if (now - battleCoverAt >= BATTLE_DEAD_BLIND_MS) {
+                selfHealReason = "战斗页被「$top」盖住 ${(now - battleCoverAt) / 1000}s（连按钮文字都没读到）"
+                return true
+            }
+        } else if (battleDeadAt != 0L || battleDeadReadAt != 0L || battleCoverAt != 0L) {
+            // 弹窗消失（回到战斗/进结算页）→ 判定作废，下一场重新数
+            battleDeadAt = 0L
+            battleDeadReadAt = 0L
+            battleCoverAt = 0L
+            battleDeadSaid = false
+        }
+
         // ══ 层 1：**只认页**（2026-10-23 两层化，见 [BATTLE_PAGE_POLL_MS]）══════════════════════
         //   `resPageKind` = 在 DialogArea 子节点上做几次 `GetComponentInChildren`（几毫秒），
         //   ⇒ 可以勤问；答 null 就**什么都不做**（不找按钮、不扫树、不读字段）。
@@ -9579,6 +9831,8 @@ object MazeLoop {
             val k = nodeKey(st)
             val n = (nodeFailed[k] ?: 0) + 1
             nodeFailed[k] = n
+            // ★2026-12-02：同上 —— 失败后回编组页按"重编"处理
+            pendingRetry = true
             // ★这一场打完了 ⇒ 清掉「Boss 已开打」标记（否则重挑战回到预览页会被跳过）
             bossOpenedAt.remove(k)
             AppState.addLog("⚠ 战斗失败 $n/3（节点 ${jStr(st, "blockId")}；「${fail.optString("text")}」）")
@@ -9721,6 +9975,10 @@ object MazeLoop {
         failNextSaid = false
         battleSaid = 0
         battleRes0 = 0L
+        battleDeadAt = 0L
+        battleDeadReadAt = 0L
+        battleCoverAt = 0L
+        battleDeadSaid = false
     }
 
     private fun intListOf(o: JSONObject, key: String): List<Int> {

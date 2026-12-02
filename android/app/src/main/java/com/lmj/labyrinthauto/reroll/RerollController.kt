@@ -25,6 +25,16 @@ sealed interface RerollResult {
         /** ★true = **当前已有开局就合格 ⇒ 直接沿用、一次都没重刷**（PC `reused` 同款，2026-10-16 加）。
          *  以前没有这个标记 ⇒ 沿用和重刷打同一句"刷到合格开局"，日志看起来像重刷过（用户指出）。 */
         val reused: Boolean = false,
+        /**
+         * ★true = 这一局还**停在起点**（block 10101、`statusType` ∈ {NONE, SUMMON_UNIT}），一个节点都没消费；
+         *  false = **半路局**（已经走过节点）。
+         *
+         * ★★这是与"本局合格"**并列的另一个口径**（2026-12-02 用户）：
+         *   · 合格与否 → 照旧用**整张图**判（[RerollJudge.judge]），不因为走过半路就改算法；
+         *   · 是否半路 → 只看当前 block / 状态。半路局**不撤退也照常继承**，进图后由
+         *     [com.lmj.labyrinthauto.logic.MazeLoop] 按当前页面继续（该编队编队、该选事件选事件）。
+         */
+        val atStart: Boolean = true,
     ) : RerollResult
 
     data class Failure(val message: String) : RerollResult
@@ -97,6 +107,10 @@ class RerollController(
                     val guildOk = curGuild == null || curGuild == guild
                     val diffOk = curDiff == null || curDiff == difficulty
                     if (j.ok && guildOk && diffOk) {
+                        // ★起点/半路只做**标注**，不影响判定（2026-12-02 用户：这是两个口径）：
+                        //   起点 = `block_id` 还是 10101（第一个节点）；走上一步就会变成 10201 之类。
+                        //   ★`block_id` 读不到（null）时不拦，按起点处理（老行为）。
+                        val atStart = (resume.currentBlockId ?: 10101L) == 10101L
                         return RerollResult.Success(
                             enterId = eid,
                             guildId = curGuild ?: guild,
@@ -109,6 +123,7 @@ bossQuestByArea = j.bossQuestByArea,
                             theory = j.theory,
                             summary = j.summary,
                             reused = true,                      // ★沿用：没撤退、没重刷
+                            atStart = atStart,
                         )
                     }
                     if (!guildOk || !diffOk) {

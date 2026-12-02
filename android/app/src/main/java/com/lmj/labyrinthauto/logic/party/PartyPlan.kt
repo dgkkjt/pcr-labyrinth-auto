@@ -52,6 +52,8 @@ object PartyPlan {
         val pool: List<Int>,
         /** ★2026-11-19：本节点失败的次数（0=首次）—— 决定用第几队，必须进缓存键 */
         val attempt: Int = 0,
+        /** ★2026-12-02：已打过的队伍（避免重复）—— 影响最终目标队，必须进缓存键 */
+        val avoidSig: String = "",
     )
 
     @Volatile private var buildKey: BuildKey? = null
@@ -92,7 +94,14 @@ object PartyPlan {
      *   ⇒ **直接命中缓存**，整整省掉一次算法（~1 秒）。
      *   不一样也不影响正确性：进页后照常实算（只是这次预算是白跑的）。
      */
-    fun precompute(ctx: PartyCtx, st: JSONObject, failed: Boolean, attempt: Int = 0) {
+    fun precompute(
+        ctx: PartyCtx,
+        st: JSONObject,
+        failed: Boolean,
+        attempt: Int = 0,
+        /** ★2026-12-02：本节点已打过的队伍（与 [partyPlan] 同一口径，保证预算结果就是最终结果） */
+        avoid: List<Set<Int>> = emptyList(),
+    ) {
         val tb = teamBuild ?: return
         val (stage, _) = stageFor(st)
         val floor = (st.opt("area") as? Number)?.toInt() ?: 1
@@ -105,6 +114,7 @@ object PartyPlan {
         //   模型分支根本没机会执行（真机上"组队：模型版"出现 0 次就是这个原因）。
         //   这里必须走同一套"模型优先、算不出再规则"的逻辑（备选队只走规则版）。
         val modelTeam = if (pickIdx == 0) modelTeamOf(stage, st, pool, failed) else null
+        var usedIdx = pickIdx
         var res = if (modelTeam != null) {
             Res(
                 stage = stage, algo = "model", cands = mutableListOf(), weak = mutableListOf(),
@@ -117,6 +127,10 @@ object PartyPlan {
                 size = LAB_PARTY_SIZE, failed = failed,
                 tpUp = ctx.tpUp, initTp = ctx.sk, topN = 3,
             )
+            // ★2026-12-02：备选队不足时不再"静默用第 1 队"（日志却写备选队#2，害人）
+            if (tops.size <= pickIdx) {
+                AppState.addLog("[!] 本关只算出 ${tops.size} 套队，没有第 ${pickIdx + 1} 套 → 仍用第 1 套")
+            }
             tops.getOrNull(pickIdx) ?: tops.first()
         } else {
             tb.buildBest(
@@ -135,10 +149,35 @@ object PartyPlan {
                 size = LAB_PARTY_SIZE, failed = failed, allowAttrlim = true,
             )
         }
-        rememberBuild(BuildKey(stage, floor, failed, ctx.sk, pool, pickIdx), res)
+        // ★2026-12-02：失败重编时"必须换人" —— 与本节点已打过的队伍相同就往后取下一个备选
+        //   （与 [partyPlan] 里同一套规则；这里提前算好，进编组页才能命中缓存）。
+        // ★avoidSig 无条件参与缓存键（即使 attempt=0）：否则编组页的键对不上，白算一遍。
+        val avoidSig = avoid.map { it.sorted().joinToString(",") }.sorted().joinToString(";")
+        if (attempt > 0 && !stage.startsWith("Boss_") && avoid.isNotEmpty()) {
+            val curSet = res.team?.mapNotNull { it.toIntOrNull() }?.toSet().orEmpty()
+            if (curSet.isNotEmpty() && avoid.any { it == curSet }) {
+                var idx = usedIdx
+                while (idx < 2) {
+                    idx++
+                    val tops = tb.buildTop(
+                        stage, pool.map { it.toString() }, relicsSkill = ctx.sk, floor = floor,
+                        size = LAB_PARTY_SIZE, failed = failed,
+                        tpUp = ctx.tpUp, initTp = ctx.sk, topN = 3,
+                    )
+                    val alt = tops.getOrNull(idx) ?: break
+                    val t = alt.team?.mapNotNull { it.toIntOrNull() }?.toSet().orEmpty()
+                    if (t.isNotEmpty() && avoid.none { it == t }) {
+                        res = alt
+                        usedIdx = idx
+                        break
+                    }
+                }
+            }
+        }
+        rememberBuild(BuildKey(stage, floor, failed, ctx.sk, pool, pickIdx, avoidSig), res)
         AppState.addLog(
             "… 提前算队伍 ${SystemClock.elapsedRealtime() - t0}ms" +
-                "（${if (pickIdx > 0) "备选队#${pickIdx + 1}" else if (modelTeam != null) "模型版" else "规则版"}，" +
+                "（${if (usedIdx > 0) "备选队#${usedIdx + 1}" + (if (attempt > 0) "·第${attempt + 1}次尝试" else "") else if (modelTeam != null) "模型版" else "规则版"}，" +
                 "池 ${pool.size} 个，大地图持有池）",
         )
     }
@@ -626,6 +665,12 @@ object PartyPlan {
          * "排名第 N 的备选队"（见 [TeamBuild.buildTop]）；BOSS 关卡只有一队，始终用第 1 队。
          */
         attempt: Int = 0,
+        /**
+         * ★2026-12-02（用户反馈"失败连续 3 次不换人"）：本节点**已经打过的那几套队伍**。
+         * 失败重编时若算出来的目标跟其中某套完全相同 ⇒ 自动往后取下一个备选（第 2/3 队），
+         * 保证"每次重试都真的换人"；池里确实凑不出别的组合时**明确打日志**，不自欺欺人。
+         */
+        avoid: List<Set<Int>> = emptyList(),
     ): Plan {
         val curNm = intListOf(pt.optJSONArray("nowMember")).filter { it != 0 }
         val cur = if (curNm.isNotEmpty()) curNm else (pt.optJSONArray("icons") ?: JSONArray())
@@ -694,9 +739,11 @@ object PartyPlan {
         //   · 关卡带 `tank_on_fail`（失败要补坦克）：前两次仍用第 1 队，第 3 次才换第 2 名；
         //   · 其它关卡：第 2 次用第 2 队、第 3 次用第 3 队（见 [TeamBuild.buildTop]）。
         val pickIdx = pickIdxFor(stage, attempt)
+        // ★★2026-12-02：已打过队伍的签名（只用于缓存键；集合内容不参与计算）
+        val avoidSig = avoid.map { it.sorted().joinToString(",") }.sorted().joinToString(";")
         // ★★走缓存（2026-11-07）：一轮编队要调 `partyPlan` 4 遍，每遍重跑一遍完整算法（~1 秒）⇒
         //   光"算"就吃掉好几秒。目标队伍只取决于（stage/floor/池/技能值/失败过/第几队）⇒ 没变就复用。
-        val bkey = BuildKey(stage, floor, failed, ctx.sk, pool.sorted(), pickIdx)
+        val bkey = BuildKey(stage, floor, failed, ctx.sk, pool.sorted(), pickIdx, avoidSig)
         val t0 = SystemClock.elapsedRealtime()
         var tb: Res
         val cached = cachedRes(bkey)
@@ -754,7 +801,44 @@ object PartyPlan {
             )
             rememberBuild(bkey, tb)                  // ★兜底结果回写缓存，避免下一轮又空转
         }
-        val target = tb.team?.mapNotNull { it.toIntOrNull() } ?: emptyList()
+        var target = tb.team?.mapNotNull { it.toIntOrNull() } ?: emptyList()
+        // ★★2026-12-02（用户反馈"失败连续 3 次不换人"）：失败重编时**必须换人**。
+        //   典型场景：`tank_on_fail` 关卡第 2 次仍配第 1 队（dot 队本来就带坦克 ⇒ 补坦克规则等于没变），
+        //   或 `buildTop` 的备选队不足、被 `?: tops.first()` 静默回落成第 1 队（日志却写"备选队#2"）。
+        //   这里做硬保证：目标若与本节点**已经打过的那套**相同，就往后取下一个备选（第 2/3 队）。
+        //   BOSS 关只有一队，不参与。
+        var tryIdx = pickIdx
+        var escalated = false
+        var noAlt = false
+        if (attempt > 0 && target.isNotEmpty() && !stage.startsWith("Boss_") &&
+            avoid.any { it == target.toSet() }
+        ) {
+            var idx = pickIdx
+            var picked: Res? = null
+            while (idx < 2) {
+                idx++
+                val tops = teamBuild!!.buildTop(
+                    stage, pool.map { it.toString() }, relicsSkill = ctx.sk, floor = floor,
+                    size = LAB_PARTY_SIZE, failed = failed,
+                    tpUp = ctx.tpUp, initTp = ctx.sk, topN = 3,
+                )
+                val alt = tops.getOrNull(idx) ?: break
+                val t = alt.team?.mapNotNull { it.toIntOrNull() } ?: emptyList()
+                if (t.isNotEmpty() && avoid.none { it == t.toSet() }) {
+                    picked = alt
+                    break
+                }
+            }
+            if (picked != null) {
+                tb = picked
+                target = picked.team?.mapNotNull { it.toIntOrNull() } ?: emptyList()
+                tryIdx = idx
+                escalated = true
+                rememberBuild(bkey, tb)              // 回写：同一尝试的下一轮直接命中
+            } else {
+                noAlt = true
+            }
+        }
         if (target.isEmpty()) {
             // ★仍算不出：把决策现场**打包进日志**（2026-10-19 用户）——之前只有"池 N 个"一个数，
             //   定位不了是哪道过滤筛空的（stage/floor/池成员+tier/构建内部日志）
@@ -825,6 +909,16 @@ object PartyPlan {
         // ★把**算法**也打出来（2026-10-16 加）：normal/sutong 就是"速通队"，burst/dot_only/aoe 才是有针对性的档。
         //   用户看日志时"像不像速通队"这一眼就能确认，不用去猜关卡 key。
         lines.add("关卡=$stage（算法=${tb.algo}） 层=$floor ｜ 池=持有${ctx.own.size}/本页可编入${ui.size} ｜ 加速遗物技能值=${ctx.sk}")
+        // ★2026-12-02：失败重编时把"第几次尝试 / 用第几队"写出来（原来完全看不出换没换队）
+        if (attempt > 0) {
+            lines.add(
+                "★ 本关已失败 $attempt 次 → 本次用第 ${tryIdx + 1} 队" +
+                    (if (escalated) "（上一套已经打过，自动换下一套）" else ""),
+            )
+            if (noAlt) {
+                lines.add("[!] 池里凑不出另一套不同的队伍（已试过的都只有这一套）→ 仍是同一队")
+            }
+        }
         // ★"本节点失败过"的规则生效情况写清楚（用户 2026-10-16：失败一次后要补坦克/兼职坦克）
         if (failed) {
             val tf = com.lmj.labyrinthauto.logic.team.Profiles

@@ -336,7 +336,9 @@ object RerollUseCase {
                 AppState.setRerollResultSummary(summary)
                 AppState.setRerollStatus("完成：$summary")
                 AppState.addLog(
-                    (if (r.reused) "当前开局已符合目标路线，直接沿用（未重刷）"
+                    (if (r.reused) "当前开局已符合目标路线，直接沿用（未重刷）" +
+                        // ★起点/半路只做标注：判定始终按整图，半路局也照常沿用（2026-12-02 用户）
+                        (if (r.atStart) "｜起点局" else "｜半路局（从当前节点继续）")
                     else "命中目标路线开局，总尝试次数：$lastAttempt") +
                         " ｜ " + r.summary.ifBlank { "价值=${r.actual}/${r.theory}" },
                 )

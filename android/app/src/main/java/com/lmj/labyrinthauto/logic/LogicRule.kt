@@ -26,6 +26,9 @@ import org.json.JSONObject
  *
  * ★"事件"条件读的是**本节点收集到的 [EventFact]**：演出页只读 fact（见 MazeLoop.observeEventResult /
  *   settleEventDiff），不在那时判规则；到回地图那一刻才一次性 fire。
+ * ★例外（2026-12-02 用户硬性规则）：魔物竞技场（1105/1109/1113/1117）这类"选卡 → 打一场"的事件，
+ *   判定点是**战斗开始前的预览页**，不是事件结束后 —— 选完卡时的结果事实直接带进那次 fire
+ *   （见 MazeLoop.logicExPreviewCheck / evPreviewFact），判完即清，事件结束不再补判。
  */
 object LogicRule {
 
