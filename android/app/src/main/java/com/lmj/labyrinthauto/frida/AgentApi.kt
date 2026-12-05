@@ -356,6 +356,24 @@ object AgentApi {
      */
     suspend fun labShopScrollTo(v: Float, timeoutMs: Long = 4_000L): JSONObject? =
         pressTwoPhase("labShopScrollTo", listOf(v), timeoutMs)
+
+    /**
+     * ★★cs147（2026-12-03，用户）：**公会选择页（263）滚动条定位** ——
+     * `ViewLabyrinthGuildSetting+0xD0` 控制器的 `SetScrollBarValue(v)`，v∈[0,1]。
+     * 目标公会不在可见区时不再真实 swipe，直接设滚动条值再重读 `labGuildCards` 看是否露出。
+     * 失败（不在 263 / 没这个方法）⇒ `ok=false`，调用方回退真实拖动。
+     */
+    suspend fun labGuildScrollTo(v: Float, timeoutMs: Long = 3_000L): JSONObject? =
+        pressTwoPhase("labGuildScrollTo", listOf(v), timeoutMs)
+
+    /**
+     * ★★cs148（2026-12-03，用户）：**公会卡「选择」按钮按公会名直调**。
+     * 走对象字段（`PartsLabyrinthGuildSettingPlate+0x50` 的 `CustomUIButton`）⇒ 不需要卡片可见、
+     * 不需要路径、不需要 `fullyOnScreen`。卡片还没被滚动池创建时返回 `err=guild-not-found`，
+     * 上层先设滚动条值再重试。
+     */
+    suspend fun labGuildPress(name: String, timeoutMs: Long = 3_000L): JSONObject? =
+        pressTwoPhase("labGuildPress", listOf(name), timeoutMs)
     suspend fun labResult(): JSONObject? = obj("labResult", timeoutMs = T_SLOW)
 
     /** ★结算奖励（LabyrinthTempData 内存字段）：`{ok, result:{...}, questFinish[], challenge[], rewardInfo[], normalBox[[]], rareBox[[]]}` */
@@ -480,14 +498,26 @@ object AgentApi {
     suspend fun battleResultPress(timeoutMs: Long = 4_000L): JSONObject? =
         pressTwoPhase("battleResultPress", emptyList(), timeoutMs)
 
-    /** ★直调按钮：按名字正则（+可选根）找节点并触发 `onClick`；`probe` = 只探不点。 */
+    /**
+     * ★直调按钮：按名字正则（+可选根）找节点并触发 `onClick`；`probe` = 只探不点。
+     *
+     * ★2026-12-04：`gate=true` ⇒ 投之前要求这颗按钮**游戏自己认为可点**（`CustomUIButton.isEnabled`），
+     *   否则回 `ok=false` + **`blocked=true`** + err「按钮当前不可用（…）」且**绝不触发**。
+     *   `blocked` 语义是"还没到能点的时候"，调用方只能等/重试，**不许退坐标点、不许当失败收摊**。
+     *   不传（默认）时行为与以前完全一致，只多回 `enabled`/`collider` 两个诊断字段。
+     */
     suspend fun pressNode(
         nameRe: String,
         root: String? = null,
         probe: Boolean = false,
         timeoutMs: Long = 4_000L,
+        gate: Boolean = false,
     ): JSONObject? =
-        pressTwoPhase("pressNodeStart", listOf(nameRe, root, JSONObject().put("probe", probe)), timeoutMs)
+        pressTwoPhase(
+            "pressNodeStart",
+            listOf(nameRe, root, JSONObject().put("probe", probe).put("gate", gate)),
+            timeoutMs,
+        )
 
     /** 直调链路状态（诊断）：`{hooked, where, frames, jobs, queuedCount, err}` */
     suspend fun pressState(): JSONObject? = obj("pressState", emptyList(), T_FAST)
@@ -505,8 +535,12 @@ object AgentApi {
      * `ViewLabyrinthTop.challengeButton(+0xE8) → Button(+0x10)` 这个结构体字段里），
      * 所以按名字 `pressNode` 必然失败 ⇒ 单独走这条字段直调。
      */
-    suspend fun pressStartBtn(probe: Boolean = false, timeoutMs: Long = 4_000L): JSONObject? =
-        pressTwoPhase("pressStartBtn", listOf(JSONObject().put("probe", probe)), timeoutMs)
+    suspend fun pressStartBtn(
+        probe: Boolean = false,
+        timeoutMs: Long = 4_000L,
+        gate: Boolean = false,
+    ): JSONObject? =
+        pressTwoPhase("pressStartBtn", listOf(JSONObject().put("probe", probe).put("gate", gate)), timeoutMs)
 
     /** ★地图格子**按 BlockId** 直调（`UIButton.onClick` 优先，`onPanelButtonClick` 兜底）。 */
     suspend fun pressPanel(blockId: Int, probe: Boolean = false, timeoutMs: Long = 4_000L): JSONObject? =
@@ -739,7 +773,9 @@ object AgentApi {
     /**
      * ★cs128：结算尾段**探针**（2026-11-21，用户"加探针吧，验证一次花的时间比较多"）——
      * 顶框 + 字段槽按钮 + 直调候选方法 + 对象字段 + 壳内按钮节点（只读、不点）。
-     * app 侧在"结算后加速"阶段每个**新顶框类**调一次；结果打日志供定 3/4 页直调方案。
+     *
+     * ⚠2026-12-05：**app 侧调用已移除**（5 局实测每局 12 行全空：读到的都是已销毁的壳，
+     * 字段一律 `ptr→err`；"3/4 页能不能直调"也已定案）。保留此 RPC 只供手动探测用，主循环不再调。
      */
     suspend fun probeShell(timeoutMs: Long = 8_000L): JSONObject? =
         obj("probeShell", timeoutMs = timeoutMs)

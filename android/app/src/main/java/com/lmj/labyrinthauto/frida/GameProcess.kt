@@ -162,6 +162,57 @@ object GameProcess {
         return ok
     }
 
+    /**
+     * ★★2026-12-03：把**已经在跑**的游戏任务提到前台 —— **不重启 Unity**。
+     *
+     * 为什么不能用 [launch]：`launch` 走的是 launcher 组件（PCR 是 `PermissionActivity`）。
+     * 对已经跑着的游戏发这个 intent，会真的**再走一遍启动链**（2026-12-03 22:57:22 logcat 实测：
+     * `PermissionActivity` → `AnnouncementActivity` → `MainActivity`），Unity 被重建，
+     * 2.7s 后进程 `exit(0)` 自退（`Process ... has died: fg TOP`，Watchdog 记 `code:0 msg:ok`）——
+     * 也就是"开局莫名其妙杀了一次游戏"。
+     *
+     * 正确做法：对该任务**当前的 topActivity** 发 `--activity-single-top`，系统只会把任务带到前台
+     * （实测输出 `Warning: Activity not started, its current task has been brought to the front`，
+     * pid 不变、Unity 不重建）。
+     *
+     * @return true = 已发出"提前台"指令（是否真的到了前台由调用方用前台判定确认）
+     */
+    suspend fun bringToFront(pkg: String = targetPkg): Boolean {
+        // ★2026-12-04：这里**绝不允许抛异常**。上一版解析栈顶的正则少转义了一个 `}`，
+        //   构造 Regex 时抛 PatternSyntaxException，直接冒到运行循环的 catch(Throwable)
+        //   ⇒ 整轮"运行异常中止"（session_20261204_001158：开局第一秒就结束）。
+        //   "顶前台"只是优化（失败本来就有 launch 兜底）⇒ 任何异常都降级成 false。
+        return runCatching {
+            val top = currentTopActivity(pkg)
+            if (top == null) {
+                AppState.addLog("顶前台：读不到 $pkg 的任务/栈顶 Activity → 交给调用方兜底")
+                return@runCatching false
+            }
+            val r = RootShell.exec("am start --activity-single-top -n $top", 12_000L)
+            val line = r.text.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            val ok = r.text.contains("brought to the front") ||
+                (r.exit == 0 && !r.text.contains("Exception") && !r.text.contains("Error"))
+            AppState.addLog("顶前台（single-top，不重启 Unity）：$top → ${line.take(90)}")
+            ok
+        }.getOrElse { e ->
+            AppState.addLog("顶前台失败（${e.javaClass.simpleName}: ${e.message}）→ 交给调用方兜底")
+            false
+        }
+    }
+
+    /**
+     * 从 `am stack list` 里取该包任务当前的 topActivity（`pkg/类名`）。
+     *
+     * 输出形如（Android 12）：
+     * `taskId=1059: com.bilibili.priconne/com.bilibili.permission.PermissionActivity ... topActivity=ComponentInfo{com.bilibili.priconne/com.bilibili.priconne.MainActivity}`
+     */
+    private suspend fun currentTopActivity(pkg: String): String? = RootShell.exec("am stack list", 12_000L)
+        .out.lineSequence()
+        .map { it.trim() }
+        .filter { it.startsWith("taskId=") && it.contains(": $pkg/") }
+        .mapNotNull { Regex("topActivity=ComponentInfo\\{([^}]+)\\}").find(it)?.groupValues?.get(1) }
+        .firstOrNull()
+
     /** 解析游戏的 launcher 组件名（= PC 版那条 `cmd package resolve-activity --brief`）。 */
     private suspend fun resolveLauncherComponent(pkg: String): String? = RootShell.exec(
         "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $pkg",

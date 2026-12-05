@@ -191,7 +191,7 @@ class LogicRuleTest {
             listOf(
                 LogicRule.Rule(
                     a = LogicRule.Atom.CompareAtom(LogicRule.Variable.Area, LogicRule.Op.GE, 1),
-                    act = LogicRule.Act.TokAct(1, LogicRule.TokOp.ADD, 200),
+                    act = LogicRule.Act.TokAct(1, LogicRule.TokOp.ADD, LogicRule.TOKEN_MAX + 1),
                 ),
             ),
         )

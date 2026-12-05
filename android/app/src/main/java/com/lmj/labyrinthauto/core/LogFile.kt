@@ -222,6 +222,31 @@ object LogFile {
         }
     }
 
+    /**
+     * ★2026-12-04：**同步**写一行并立刻 flush（不走 [io] 队列、不等 [FLUSH_BYTES]/[FLUSH_MS] 攒批）。
+     *
+     * 只用于"怀疑流程卡住 / 日志断流"的定位打点：2026-12-03 23:26:54 之后 session 日志一行都没再出现，
+     * 到底是"这行根本没执行"还是"执行了但死在缓冲里/队列里"无法区分 —— 用这条就能分开。
+     * 正常日志一律走 [append]。
+     */
+    fun raw(tag: String, line: String) {
+        if (!ready) return
+        runCatching {
+            val stamped = "SYNC[$tag]  $line"
+            synchronized(lock) {
+                if (session.isEmpty()) return
+                for (s in session + runSinks) {
+                    runCatching {
+                        s.w.write(stamped + "\n")
+                        s.w.flush()
+                        s.pending = 0
+                        s.lastFlush = System.currentTimeMillis()
+                    }
+                }
+            }
+        }
+    }
+
     /** 当前这局的日志路径（没在跑时为空） */
     fun runFilePath(): String = runPath
 

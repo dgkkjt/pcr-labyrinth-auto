@@ -34,8 +34,15 @@ object LogicRule {
 
     const val MAX_RULES = 30
     const val TOKEN_COUNT = 8
+
+    /**
+     * 标记取值范围：**每局初始 0，上限 999**（存档是 [IntArray]，不是定长字符串）。
+     * ★原来上限是 99：那时 UI 已允许输入 4 位数阈值，导致 `朋友 > 105` 这类规则永远不成立
+     *   （标记被钳在 99）。2026-12-04 用户决定放到 999 —— 有人习惯 ±1，也有人按事件细分累计，
+     *   99 太容易撞顶。防呆靠 [applyTok] 的钳制，不靠语言层。
+     */
     const val TOKEN_MIN = 0
-    const val TOKEN_MAX = 99
+    const val TOKEN_MAX = 999
 
     /**
      * EX 敌人档位表（读 stages.json 的 `EX_*` 档；一个下拉项 = 一个档 = 一组敌人 unitId）。

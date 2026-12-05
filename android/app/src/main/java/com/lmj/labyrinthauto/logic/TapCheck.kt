@@ -40,6 +40,179 @@ import kotlinx.coroutines.delay
  */
 object TapCheck {
 
+    // ══════════════ 点击/直调统计（2026-12-04 用户："抓一下整局中其他直调可以优化的点"）══════════════
+    /**
+     * 每个动作一行累计（`what` 里的数字归并成 `#`），**只在整轮结束时打一段**（[logSummary]）。
+     *
+     * 为什么记在这里：所有"点一下 → 探一下"的调用都收口于 [run]，只有这里知道
+     *   · "第几次尝试才看到变化"（判据灵不灵）；
+     *   · "探测窗口探满了没"（白等了多久）；
+     *   · 一发到底投出去没有（[PressOut] 三档在调用点被怎么处理）。
+     * 逐次点击不刷日志（用户嫌吵），只留这张表。
+     */
+    private class Stat {
+        var n = 0            // 调用次数
+        var firstHit = 0     // 第 1 次尝试就观测到变化
+        var multi = 0        // 需要 ≥2 次尝试
+        var unreached = 0    // 窗口内一直没观测到变化（含"可能已投"收工）
+        var full = 0         // 有尝试把探测窗口探满都没看到变化
+        var s2n = 0          // 带阶段 2 的调用
+        var s2hit = 0
+        var s2to = 0
+        var s2ms = 0L        // 阶段 2 命中的累计耗时
+        var unc = 0          // 出现过"可能已投"
+        var reads = 0        // 探针读失败次数（不算离开）
+        var skips = 0        // pressFn 返回 null（这拍不该点）
+        var presses = 0      // 真实投递次数
+        val ms = ArrayList<Long>(8)   // 每次投递耗时
+        var spent = 0L       // 这些调用累计耗时（含等页面）
+        /** ★候选信号样本（探针顺带带回来的诊断串，第 1/2/4/8 拍 + 命中那拍）。
+         *  这正是 [Probe.diag] 当初存在的理由：判断"有没有比等页面更早的确认信号"。 */
+        val diags = ArrayList<String>(4)
+    }
+
+    private val stats = HashMap<String, Stat>()
+
+    /** 整轮开跑前清空（与 [clearDedupe] 不同：这个按"整轮"算，不按局）。 */
+    fun resetStats() = synchronized(stats) { stats.clear() }
+
+    private fun record(
+        what: String,
+        attempts: Int,
+        left: Boolean,
+        fullWin: Boolean,
+        s2: Int,
+        s2ms: Long,
+        uncertain: Boolean,
+        reads: Int,
+        skips: Int,
+        presses: Int,
+        ms: List<Long>,
+        spent: Long,
+        diagSeq: List<String> = emptyList(),
+    ) {
+        val key = what.replace(Regex("\\d+"), "#").replace(Regex("#+"), "#")
+        synchronized(stats) {
+            val s = stats.getOrPut(key) { Stat() }
+            s.n++
+            if (left && attempts <= 1) s.firstHit++ else if (attempts > 1) s.multi++
+            if (!left) s.unreached++
+            if (fullWin) s.full++
+            if (s2 > 0) {
+                s.s2n++
+                if (s2 == 1) { s.s2hit++; s.s2ms += s2ms } else s.s2to++
+            }
+            if (uncertain) s.unc++
+            s.reads += reads
+            s.skips += skips
+            s.presses += presses
+            s.ms.addAll(ms)
+            s.spent += spent
+            for (d in diagSeq) {
+                if (s.diags.size >= 4) break
+                if (s.diags.none { it == d }) s.diags.add(d)
+            }
+        }
+    }
+
+    private fun pct(v: List<Long>): Pair<Long, Long> {
+        if (v.isEmpty()) return 0L to 0L
+        val s = v.sorted()
+        return s[(s.size - 1) * 50 / 100] to s[(s.size - 1) * 90 / 100]
+    }
+
+    /**
+     * 整轮结束打一段统计：总量一行 + 每个动作一行（按累计耗时降序，最多 40 行）。
+     *
+     * 读法：`一击` 越低、`重试`/`未观测` 越高 ⇒ 这个动作"点下去有没有生效"判不出来（判据问题）；
+     *       `探满` 高 ⇒ 判据晚于动作本身，白等；`投递 P90` 高 ⇒ 我们找按钮慢或游戏线程忙。
+     *       `探针` 段是**候选信号序列**（第 1/2/4/8 拍 + 命中那拍）——看哪个字段先动、
+     *       心动的那一拍比"页面离开"早多少，就知道能不能拿它当更早的确认信号。
+     */
+    fun logSummary() {
+        val snap = synchronized(stats) { stats.entries.map { it.key to it.value } }
+        if (snap.isEmpty()) return
+        var n = 0; var first = 0; var multi = 0; var unreached = 0; var full = 0
+        var s2n = 0; var s2to = 0; var unc = 0; var reads = 0; var skips = 0; var presses = 0
+        val all = ArrayList<Long>()
+        for ((_, s) in snap) {
+            n += s.n; first += s.firstHit; multi += s.multi; unreached += s.unreached
+            full += s.full; s2n += s.s2n; s2to += s.s2to; unc += s.unc
+            reads += s.reads; skips += s.skips; presses += s.presses
+            all.addAll(s.ms)
+        }
+        val p = pct(all)
+        AppState.addLog(
+            "[直调统计] 共 $n 次（真实投递 $presses 发，投递 P50 ${p.first}ms / P90 ${p.second}ms）" +
+                "｜一击命中 $first｜需 2+ 次 $multi｜始终未观测 $unreached｜探满窗口 $full" +
+                "｜阶段2 超时 $s2to/$s2n｜可能已投 $unc｜探针读失败 $reads｜跳过 $skips",
+        )
+        for ((k, s) in snap.sortedByDescending { it.second.spent }.take(40)) {
+            val q = pct(s.ms)
+            val s2avg = if (s.s2hit > 0) s.s2ms / s.s2hit else 0L
+            AppState.addLog(
+                "[直调统计] $k｜${s.n} 次｜一击 ${s.firstHit}｜重试 ${s.multi}｜未观测 ${s.unreached}" +
+                    "｜探满 ${s.full}｜阶段2 ${s.s2hit}/${s.s2n}（均 ${s2avg}ms）超时 ${s.s2to}" +
+                    "｜投递 P50 ${q.first}ms P90 ${q.second}ms｜累计 ${s.spent / 1000}s" +
+                    // ★候选信号：探针第 1/2/4/8 拍 + 命中那拍的 diag。用来回答
+                    //   "有没有比等页面更早的确认信号"——同一行里能看出哪个字段先动。
+                    (if (s.diags.isEmpty()) "" else "｜探针 " + s.diags.joinToString(" → ")),
+            )
+        }
+    }
+
+    /**
+     * ★★2026-12-04：**直调一发的三种结局**（判据从刷开局那套搬过来，见 `InGameReroll.pressUncertain`）。
+     *
+     * 迷宫侧原来只有 `ok=true / false` 两档，于是 `ok=false` 一律当"没投" ⇒ 退坐标点一次、或再投一次。
+     * 但 `ok=false` 里混着两种完全不同的东西：
+     *   · 「没找到匹配节点 / 不在屏内 / 没有按钮组件 / 被同源闸门拒」= **确定没投** ⇒ 退坐标安全；
+     *   · 「投递超时：游戏线程 Xms 内没执行 / 无回包（RPC 超时）」= 这一发**可能已经在游戏线程的队列里**，
+     *     之后会迟到执行 ⇒ 再补一发就是"同一个按钮打两次"（刷开局实测：重复提交 → 服务器 205 回标题）。
+     * ⇒ 三档。`UNCERTAIN` 只允许"继续观察"，**绝不允许补点、也不允许重投**。
+     */
+    enum class PressOut {
+        /** 已投递：`ok=true`，或 `Execute` 抛了异常但 onClick 确实被调到了（`via` 非空）。 */
+        DONE,
+
+        /** 确定没投：连 onClick 都没调到（没找到节点 / 不在屏内 / 没有按钮组件 / 闸门拒绝）。 */
+        NOT_SENT,
+
+        /** 可能已投：投递超时、RPC 无回包、错误原因未知 ⇒ 只许等/观察。 */
+        UNCERTAIN,
+    }
+
+    /**
+     * 直调返回对象 → 三档结局（**纯函数**，单测见 `DirectPressOutcomeTest`）。
+     *
+     * @param ok `ok=true` = EventDelegate.Execute 没抛异常
+     * @param via 非空 = onClick 真的被调到了（Execute 抛异常时 ok=false 但 via 有值 ⇒ 仍算已投）
+     * @param blocked 同源闸门拒投（`isEnabled=false`）⇒ 确定没投
+     * @param err agent 给的错误串；空 = 没回包 ⇒ 不能假定没投
+     */
+    fun classify(ok: Boolean, via: String?, err: String?, blocked: Boolean): PressOut {
+        if (ok) return PressOut.DONE
+        if (blocked) return PressOut.NOT_SENT
+        if (!via.isNullOrBlank()) return PressOut.DONE
+        val e = err.orEmpty().trim()
+        if (e.isEmpty()) return PressOut.UNCERTAIN                  // 无回包 / 没说原因
+        if (e.contains("投递超时") || e.contains("超时") || e.contains("没应答")) {
+            return PressOut.UNCERTAIN                                // 可能还在游戏线程队列里
+        }
+        return PressOut.NOT_SENT
+    }
+
+    /** 便捷：把一次直调 RPC 的返回值转成三档；`null`（RPC 超时/异常，连句柄都没拿到）= 可能已投。 */
+    fun outcome(pr: org.json.JSONObject?): PressOut =
+        if (pr == null) PressOut.UNCERTAIN
+        else classify(
+            ok = pr.optBoolean("ok"),
+            via = pr.optString("via"),
+            err = pr.optString("err"),
+            blocked = pr.optBoolean("blocked"),
+        )
+
+
     /** ★跨轮持久去重表（2026-11-24）：`dedupeKey → 上次真正投递的时刻`（elapsedRealtime）。
      *  60s 覆盖"游戏自重试约 20s"且留兜底；换局/自愈重连由 [clearDedupe] 清空。 */
     private const val DEDUPE_HOLD_MS = 60_000L
@@ -141,10 +314,14 @@ object TapCheck {
          * 复用本模型而不是另写一套：重试、探针节奏、到达目标页的判据全都一样，
          * 直调只是**换一个触发方式** —— 不投屏幕坐标 ⇒ 不受前台/遮挡/叠层影响，也省掉 `input tap` 的 ~110ms。
          *
-         * @return `true` = 已投递到游戏线程；`false` = 投递失败（直接收工）；
-         *         `null` = 这一刻不该点（页面在切 / 按钮没定位到）⇒ 跳过并重试，**不消耗** [retries]
+         * ★★2026-12-04（用户）：返回值从 `Boolean?` 改成 [PressOut]`?` —— 多出"**可能已投**"这一档：
+         *   · [PressOut.DONE]     已投递 ⇒ 照常只探不投；
+         *   · [PressOut.NOT_SENT] 确定没投 ⇒ `false` 收工（调用方退坐标是安全的）；
+         *   · [PressOut.UNCERTAIN] 可能已投 ⇒ **同样只探不投**；窗口结束还没离开时按"已投"收工
+         *     （返回 true），**绝不退回坐标补点** —— 补点就是同一个按钮打两次。
+         *   · `null` = 这一刻不该点（页面在切 / 按钮没定位到）⇒ 跳过并重试，**不消耗** [retries]
          */
-        pressFn: (suspend () -> Boolean?)? = null,
+        pressFn: (suspend () -> PressOut?)? = null,
         /**
          * ★★**直调最多真正投递几次**（默认 1，**不可放开**）。
          *
@@ -201,11 +378,33 @@ object TapCheck {
         var skip = 0                        // "这一刻不该点"的次数（不消耗 retries，但要有上限防死循环）
         var firstSkip = 0                   // 首点前已经跳过的拍数
         var directFired = 0                 // ★直调已经真正投递过几次（受 [pressMax] 限制）
+        var uncertain = false               // ★有一发"可能已投"（投递超时/无回包）⇒ 时不再补点
         var left = false
         var nowTop = ""
+        // ── 统计口径（只在整轮结束时由 [logSummary] 打一段，现场不打）──
+        val tRun = android.os.SystemClock.elapsedRealtime()
+        val pressList = ArrayList<Long>(4)
+        var pressNull = 0                   // pressFn 返回 null 的拍数（"这一刻不该点"）
+        var readFail = 0                    // 探针读失败次数（不能当"离开"）
+        var probeFull = false               // 有尝试把探测窗口探满都没看到变化
+        var lastDiag = ""                   // 最后一次探针带回的诊断串（进超时日志，别再让它变死数据）
+        val diagSeq = ArrayList<String>(4)  // ★候选信号样本（见 [Stat.diags]）
+        var s2 = 0                          // 0=没有阶段2 / 1=到达 / 2=超时
+        var s2ms = 0L
         // ★直调档细探（60ms）⇒ 探针次数放大到 ≥10，保证总窗口仍 ≥600ms（原来 4×150）。
         //   窗口不缩是**必须**的：窗口太短会判"没生效"⇒ 外层重进 ⇒ pressMax 额度重置 ⇒ 重复 onClick。
         val maxProbe = if (fast) maxOf(probe.coerceAtLeast(1), 10) else probe.coerceAtLeast(1)
+        // 所有出口都从这里过：记一笔账，再原样返回
+        fun finish(result: Boolean): Boolean {
+            record(
+                what = what, attempts = attempt, left = left, fullWin = probeFull,
+                s2 = s2, s2ms = s2ms, uncertain = uncertain,
+                reads = readFail, skips = pressNull, presses = directFired,
+                ms = pressList, spent = android.os.SystemClock.elapsedRealtime() - tRun,
+                diagSeq = diagSeq,
+            )
+            return result
+        }
         while (attempt < retries.coerceAtLeast(1)) {
             // ★2026-11-12（用户）：新页刚出现时按钮还在入场动画（RectTransform 未落位）⇒
             //   首次点击前先**只读不点**跳几拍，下一拍 `xyAt` 会重新取落位后的坐标再点。
@@ -213,7 +412,7 @@ object TapCheck {
             if (attempt == 0 && firstSkip < effSkipFirstHits) {
                 firstSkip++
                 skip++
-                if (skip > skipMax) return false
+                if (skip > skipMax) return finish(false)
                 delay(effSkipDelayMs)
                 continue
             }
@@ -230,15 +429,26 @@ object TapCheck {
                     //   在 pressFn 真正读按钮/Execute 之前 ⇒ 给慢设备/入场动画一段稳定时间。
                     if (directLeadMsValue > 0L) delay(directLeadMsValue)
                     // ★直调：null = 这一刻不该点（页面在切 / 按钮没定位到）⇒ 跳过并重试，不消耗 retries
+                    val tPress = android.os.SystemClock.elapsedRealtime()
                     val fired = runCatching { pressFn() }.getOrNull()
+                    val pressMs = android.os.SystemClock.elapsedRealtime() - tPress
+                    // ★2026-12-04：直调耗时诊断（≥300ms 才打）——分清"我们找得慢"和"游戏没就绪"
+                    if (pressMs >= 300L) {
+                        AppState.addLog("[diag] 直调 $what：${pressMs}ms（结果 ${fired ?: "跳过"}）")
+                    }
+                    pressList.add(pressMs)
                     if (fired == null) {
+                        pressNull++
                         skip++
-                        if (skip > skipMax) return false
+                        if (skip > skipMax) return finish(false)
                         delay(effSkipDelayMs)
                         continue
                     }
                     attempt++
-                    if (!fired) return false
+                    // ★确定没投（连 onClick 都没调到）⇒ 交调用方，退坐标是安全的
+                    if (fired == PressOut.NOT_SENT) return finish(false)
+                    // ★可能已投 ⇒ 只探不投；窗口结束仍没离开则按"已投"收工，绝不补点
+                    if (fired == PressOut.UNCERTAIN) uncertain = true
                     directFired++
                     // ★★只有 pressFn 真正投递成功（fired=true）才记去重时刻 ——
                     //   上面 fired==null（页面在切/按钮没定位）的跳拍绝不能占住 key，
@@ -252,7 +462,7 @@ object TapCheck {
                     val p = runCatching { xyAt() }.getOrNull()
                     if (p == null) {
                         skip++
-                        if (skip > skipMax) return false
+                        if (skip > skipMax) return finish(false)
                         delay(skipDelayMs)
                         continue
                     }
@@ -260,7 +470,7 @@ object TapCheck {
                     py = p.second
                 }
                 attempt++
-                if (!tapFn(px, py, what)) return false
+                if (!tapFn(px, py, what)) return finish(false)
             }
             // ★2026-11-19（日志精简）：删掉「⏱ probe … 轨迹」输出（每次探测一行、纯诊断噪音）；
             //   命中与否由下面的 `⤷ …` 一行体现。
@@ -274,6 +484,18 @@ object TapCheck {
                     // ★一次快照：top / 判据 / 诊断同源；读失败 ⇒ top 空、left=false（不算离开）
                     val ps = runCatching { probeState() }.getOrNull()
                     nowTop = ps?.top ?: ""
+                    if (ps == null) {
+                        readFail++
+                    } else {
+                        if (ps.diag.isNotEmpty()) lastDiag = ps.diag
+                        // ★候选信号采样：第 1/2/4/8 拍 + 命中那拍（不再逐拍刷日志）
+                        val sample = ps.left || probed == 1 || probed == 2 || probed == 4 || probed == 8
+                        if (sample && ps.diag.isNotEmpty() && diagSeq.size < 4 &&
+                            diagSeq.lastOrNull() != ps.diag
+                        ) {
+                            diagSeq.add(if (ps.diag.length > 96) ps.diag.take(96) else ps.diag)
+                        }
+                    }
                     hit = ps?.left == true
                 } else {
                     nowTop = if (readTop != null) {
@@ -282,7 +504,10 @@ object TapCheck {
                         runCatching { AgentApi.labTop() }.getOrNull() ?: ""
                     }
                     // 探针读失败 ⇒ **不算"离开"**
-                    if (readTop != null && nowTop == unknownTop) continue
+                    if (readTop != null && nowTop == unknownTop) {
+                        readFail++
+                        continue
+                    }
                     // 判据优先用 reached（"到达目标页了没"）；没传就退回老行为（离开 from 就算生效）
                     hit = if (reached != null) reached(nowTop) else (nowTop !in from)
                 }
@@ -311,10 +536,26 @@ object TapCheck {
                     break
                 }
             }
+            if (!left) probeFull = true     // 这一拍的窗口被探满了，仍没看到变化
             if (left) break
         }
-        if (!left) return false
-        if (expect.isEmpty()) return confirmed()
+        if (!left) {
+            // ★2026-12-04：这一发"可能已投"但没观察到页面变化 ⇒ **按已投收工**（返回 true）。
+            //   返回 false 会让调用方退坐标补点/重投 —— 而这一发可能已经在游戏线程排队执行，
+            //   补点就是同一个按钮打两次（刷开局实测会触发服务器 205）。
+            //   收工后由外层**按实际页面**继续（迷宫所有分支都是状态驱动的，下一拍自会重读）。
+            //   ⚠这里**不能**走 [confirmed]：那个函数会删掉 [dedupeKey]，外层重进时就会再投一次。
+            if (uncertain) {
+                AppState.addLog(
+                    "⚠ [${from.joinToString("/")}] --$what--> 直调结果不确定（投递超时/无回包）" +
+                        "→ 按已投收工，不补点（下一拍按实际页面继续）" +
+                        (if (lastDiag.isNotEmpty()) "｜最后探针 $lastDiag" else ""),
+                )
+                return finish(true)
+            }
+            return finish(false)
+        }
+        if (expect.isEmpty()) return finish(confirmed())
 
         // ── 阶段 2：**停手**，只等目标页面出现 ──
         //   "离开前一个页面就结束点击，但要等到后一个页面出现，才算状态机完成"（2026-11-07 用户）
@@ -323,43 +564,59 @@ object TapCheck {
             // ① 目标页（便宜、准）。★2026-11-09：调用方给了 `readTop` 就用它 ——
             //   刷开局那套用的是 **viewId**（`259/263/264`），和窗口名是两套口径；
             //   没给就还是原来的窗口名。
-            val t = if (readTop != null) {
-                runCatching { readTop() }.getOrDefault(unknownTop)
+            // ★★2026-12-04：**读失败绝不能算"到达"**。原来这里是 `?: ""`，RPC 超时也得到空串，
+            //   而 `expect={""}`（"回地图/没对话框了"）正好就是空串 ⇒ 读失败被当成成功。
+            //   与阶段 1 的 `unknownTop` 同一口径：读不到 = 继续等，不推进状态机。
+            val raw = if (readTop != null) {
+                runCatching { readTop() }.getOrNull()
             } else {
-                runCatching { AgentApi.labTop() }.getOrNull() ?: ""
+                runCatching { AgentApi.labTop() }.getOrNull()
             }
+            if (raw == null || (readTop != null && raw == unknownTop)) {
+                readFail++
+                delay(100)
+                continue
+            }
+            val t = raw
             // ★自定义到达判据优先（如"卡片签名变了"）：top 没变也能立即算到达（Boss 两轮选人）。
             if (arrived != null && runCatching { arrived(t) }.getOrDefault(false)) {
+                s2 = 1; s2ms = android.os.SystemClock.elapsedRealtime() - t0
                 if (verbose) {
                     AppState.addLog(
                         "⤷ 阶段2 [${from.joinToString("/")}] --$what--> 自定义到达（卡片刷新，top=$t）" +
-                            "用时 ${android.os.SystemClock.elapsedRealtime() - t0}ms",
+                            "用时 $s2ms ms",
                     )
                 }
-                return confirmed()
+                return finish(confirmed())
             }
             if (t in expect) {
+                s2 = 1; s2ms = android.os.SystemClock.elapsedRealtime() - t0
                 if (verbose) {
                     AppState.addLog(
                         "⤷ 阶段2 [${from.joinToString("/")}] --$what--> 到达 [$t] " +
-                            "用时 ${android.os.SystemClock.elapsedRealtime() - t0}ms",
+                            "用时 $s2ms ms",
                     )
                 }
-                return confirmed()
+                return finish(confirmed())
             }
             // ② 特殊目标 `@battle`：进战斗后**没有对话框**（labTop 是空串），只能用 inBattle 判
             if ("@battle" in expect && runCatching { AgentApi.labInBattle() }.getOrDefault(false)) {
+                s2 = 1; s2ms = android.os.SystemClock.elapsedRealtime() - t0
                 if (verbose) {
                     AppState.addLog(
                         "⤷ 阶段2 [${from.joinToString("/")}] --$what--> 已进入战斗 " +
-                            "用时 ${android.os.SystemClock.elapsedRealtime() - t0}ms",
+                            "用时 $s2ms ms",
                     )
                 }
-                return confirmed()
+                return finish(confirmed())
             }
             delay(100)
         }
-        AppState.addLog("⤷ 阶段2 [${from.joinToString("/")}] --$what--> 等 $expectTimeoutMs ms 仍未到达（期望 $expect）")
-        return false
+        s2 = 2
+        AppState.addLog(
+            "⤷ 阶段2 [${from.joinToString("/")}] --$what--> 等 $expectTimeoutMs ms 仍未到达（期望 $expect" +
+                (if (lastDiag.isNotEmpty()) "｜最后探针 $lastDiag" else "") + "）",
+        )
+        return finish(false)
     }
 }

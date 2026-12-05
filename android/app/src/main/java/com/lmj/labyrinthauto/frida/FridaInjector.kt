@@ -334,6 +334,17 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
         //   `am force-stop` 是异步的，残留/僵死 pid 仍会被 gamePid() 读到 ⇒ 旧逻辑认为"游戏在跑"，
         //   永远不调 am start，只对着坏 pid 反复等映射，直到上层 90s 超时停手（见事故诊断包）。
         var forceLaunch = false
+        /**
+         * ★2026-12-03（用户："开局杀游戏我可以理解，但杀了之后为什么没拉起"）：
+         * 自愈里**本循环自己**杀掉的进程，必须自己拉起。
+         *
+         * 背景：局内刷开局整段会由业务层开 [GameProcess.beginExternalOp]（防注入循环抢上层的
+         * 启动意图），而在那个窗口里本循环看到"没有进程"时**故意不发 am start**、只等上层调起；
+         * 可上层的调起动作在会话开头就做完了（之后一直在等 agent 回连）⇒ 本循环自愈杀掉进程后
+         * **没有任何人再拉起**，一直空转到上层 60s 超时（2026-12-03 22:57 实测就是这个）。
+         * 窗口的语义是"别抢上层的启动意图"，不是"永远不启动" —— 自己杀的自己负责。
+         */
+        var selfKill = false
         /** 本次自愈杀掉的坏 pid：forceLaunch 期间仍被 [gamePid] 读到就一律当残留忽略。 */
         var stalePid = -1
         // ★架构闸门（2026-10-29）：每次进城只查一次（dumpsys 也有开销）。见 [AbiRepair.ensure]。
@@ -362,6 +373,7 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
             reinjectDead = false
             forceLaunch = false
             stalePid = -1
+            selfKill = false          // 会话边界清掉（见 softResetLoopState 里同名说明）
             boundPid = -1
             boundGen = -1
             saidPidOdd = 0
@@ -388,6 +400,9 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
             reinjectDead = false
             forceLaunch = false
             stalePid = -1
+            // ★2026-12-03：会话边界清掉"自己杀的要自己拉起" —— 否则上一局留下的 true 会让本循环在
+            //   新会话的显式窗口里也照发 am start，和上层的冷启动/重装抢（窗口本来就是为了避免这个）。
+            selfKill = false
             saidPidOdd = 0
             firstSeen.clear()
         }
@@ -563,7 +578,7 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
                 // ★上层正在显式操作进程（kill / launch / 重装）：启动意图归它，这一拍不发 am start，
                 //   只等下一拍看到 pid。窗口结束（或上层失败后 reset）时 forceLaunch / pidMisses
                 //   都还在，注入循环会照常补调起，不存在"没人拉起游戏"的死角。
-                if (GameProcess.externalRestart) {
+                if (GameProcess.externalRestart && !selfKill) {
                     stage = "显式进程操作窗口：等上层调起游戏"
                     pidMisses = 0
                     delay(POLL_MS)
@@ -603,6 +618,7 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
                     continue
                 }
                 AppState.addLog("游戏已起来 pid=$pid（第 $launchTries 次调起）")
+                selfKill = false                     // 已把"自己杀的那次"补拉起，窗口语义恢复常态
             }
             if (pid != lastPid) {
                 // 记下"app 第一次看到这个 pid 的时刻"（时间兜底口径 + 日志用）
@@ -629,6 +645,7 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
                         }
                         stage = "等就绪判坏进程（$readyWhy）→ 自愈杀游戏重开"
                         launchTries = 0
+                        selfKill = true                  // 自己杀的 ⇒ 下拍必须自己拉起（见 [selfKill]）
                         GameProcess.kill()
                         lastPid = -1
                         forceLaunch = true
@@ -749,6 +766,7 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
                         if (injectCycles >= MAX_INJECT_CYCLES) {
                             injectCycles = 0
                             stage = "注入反复失败 → 暂停自愈 ${CYCLE_PAUSE_MS / 1000}s"
+                            selfKill = true
                             GameProcess.kill()
                             stalePid = pid
                             forceLaunch = true        // 暂停结束后必须真的重新调起，别对着残留 pid 等映射
@@ -773,6 +791,7 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
                             else "连续 $MAX_INJECT_FAILS 次注入失败 → 自愈：杀掉游戏重开",
                         )
                         stage = "注入失败自愈：杀掉游戏重开"
+                        selfKill = true
                         GameProcess.kill()
                         lastPid = -1                 // 下一轮走"游戏没在跑，调起它"
                         forceLaunch = true
@@ -830,6 +849,7 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
                         reinjectDead = false
                         stalePid = lastPid
                         stage = "agent 掉线自愈：杀掉游戏重开"
+                        selfKill = true
                         GameProcess.kill()
                         lastPid = -1
                         forceLaunch = true

@@ -315,6 +315,9 @@ object MazeLoop {
         labSpeedupTries = 0
         LogFile.init(ctx.applicationContext)
         LogFile.beginRun("maze")
+        // ★2026-12-04（用户："抓一下整局中其他直调可以优化的点"）：本局点击/直调统计从零开始，
+        //   本局结束（[finally] 里）打在 run 文件末尾，一局一段，正好对上"点到了没有、等了多久"。
+        TapCheck.resetStats()
         PlanProbe.startRun(ctx.applicationContext)      // ★观测：一局一个 maze_seq_*.jsonl
         BossChain.reset()                              // ★Boss 链影子：每局从头算
         // ★局号写进**本局文件**（见 [roundLabel] 的注释）：日志页靠这行认「第几局」
@@ -343,6 +346,9 @@ object MazeLoop {
                 else -> "ABORT_EXIT"
             }
             PlanProbe.endRun(endTag)        // ★观测：补 run_end 行并关文件（失败自禁用，不影响本局）
+            // ★2026-12-04：本局点击/直调统计（总量一行 + 每个动作一行，按累计耗时降序，最多 40 行）。
+            //   放在 endRun 之前 ⇒ 落在**本局**的 run 文件里，导出日志就能直接看。
+            runCatching { TapCheck.logSummary() }
             LogFile.endRun(
                 done = runFinished,
                 tag = endTag,
@@ -1132,65 +1138,22 @@ object MazeLoop {
                 //   实测在 BOSS 战（blockId=50801）期间与结算页重活叠加 ⇒ **游戏主循环冻住 80s**
                 //   （10:46 那局自愈重启）。庆祝动画改走别的手段，这里不再做任何扫描。
             }
-            // ★cs128 探针（2026-11-21 用户："加探针吧，验证一次花的时间比较多"）：结算尾段的
-            //   演出壳/FullSize/Big 每个**新顶框类**只探一次（[AgentApi.probeShell] 只读、不点）。
-            //   一次采集"3/4 页能不能直调"的全部信息：字段槽按钮 + 直调候选方法 + 对象字段 + 壳内按钮节点。
+            // ★结算尾段「壳内 Animator.speed 拉大」（2026-11-22 用户"2/3屏加速做掉"）：每个**新顶框类**
+            //   只设一次 ⇒ Spine/滚分瞬间播完，不必靠点中心跳过。
+            //   ⚠原 cs128 `probeShell` 探针（字段槽按钮/直调候选/节点/字段 dump）2026-12-05 删除：
+            //   5 局实跑每局 12 行**全空**（读到的都是已销毁的壳，字段一律 `ptr→err`），
+            //   它要采集的"3/4 页能不能直调"已定案（见 battleResultPathBtn / LAB_PATHS）。
+            //   ⚠原 `labDumpComps` 组件 dump 也一并删除：它只服务"哪些节点被改速"的排查，
+            //   现在 `[加速] … Animator=N speed=50` 一行已足够确认生效。
             if (labResultSeen && top.isNotEmpty()) {
                 val shell = top.removeSuffix("(Clone)")
-                if (shell in LAB_TAIL_PROBE_SHELLS && tries.getOrPut("$tag|probe_$shell", { 0 }) == 0) {
-                    tries["$tag|probe_$shell"] = 1
-                    val pr = runCatching { AgentApi.probeShell() }.getOrNull()
-                    if (pr?.optBoolean("ok") == true) {
-                        val ms = pr.optJSONArray("methods") ?: JSONArray()
-                        val methods = (0 until ms.length()).joinToString(",") { ms.optString(it) }
-                        AppState.addLog(
-                            "[探针] $shell（comp=${pr.optString("compCls")}）" +
-                                "字段槽按钮=[${jArrCompact(pr, "buttons", listOf("name", "x", "y"))}]" +
-                                "｜直调候选=[$methods]",
-                        )
-                        AppState.addLog("[探针] $shell 节点=[${jArrCompact(pr, "nodes", listOf("name", "x", "y"))}]")
-                        val flds = pr.optJSONArray("fields") ?: JSONArray()
-                        val sb = StringBuilder()
-                        for (i in 0 until flds.length()) {
-                            sb.append(flds.optString(i)).append("；")
-                            if ((i + 1) % 8 == 0 || i == flds.length() - 1) {
-                                AppState.addLog("[探针] $shell 字段: ${sb.trimEnd('；')}")
-                                sb.setLength(0)
-                            }
-                        }
-                    } else {
-                        AppState.addLog("[探针] $shell 失败：${pr?.optString("err").orEmpty().ifEmpty { "无回包" }}")
-                    }
-                    // ★2026-11-22（用户）：3 屏演出壳额外 dump **动画组件**（找能否用 Animator.speed 加速，
-                    //   免去"必须点中心才能跳过"）。一次结算采一次，不依赖外部时机。
-                    if (shell == "DialogAnimationViewer" || shell == "DialogLabyrinthResult") {
-                        // ★2026-11-22（用户"2/3屏加速做掉"）：把壳内 Animator.speed 设大 ⇒ Spine/滚分瞬间播完。
-                        val spd = runCatching {
-                            AgentApi.obj("labSpeedupAnim", listOf<Any?>(50.0), timeoutMs = 4_000L)
-                        }.getOrNull()
-                        if (spd != null) {
-                            AppState.addLog("[加速] $shell Animator=${spd.optInt("count")} speed=50（${spd.optString("err")}）")
-                        }
-                        // ★★2026-11-22：**2 屏不采组件** —— 它的壳挂在 canvas 下，`_walkForRoot` 会遍历
-                        //   4936 个节点（实测 3649ms）。3 屏的壳是独立壳（55 节点），照常采。
-                        val dc = if (shell == "DialogAnimationViewer") {
-                            runCatching { AgentApi.obj("labDumpComps", timeoutMs = 15_000L) }.getOrNull()
-                        } else null
-                        if (dc != null) {
-                            val hits = dc.optJSONArray("hits") ?: JSONArray()
-                            AppState.addLog(
-                                "[组件] ${dc.optString("top")} 节点=${dc.optInt("nodes")} 命中=${hits.length()}",
-                            )
-                            for (i in 0 until minOf(hits.length(), 20)) {
-                                val h = hits.optJSONObject(i) ?: continue
-                                val extra = buildString {
-                                    if (h.has("speed")) append(" speed=").append(h.optDouble("speed"))
-                                    if (h.has("dur")) append(" dur=").append(h.optDouble("dur"))
-                                    if (h.has("alpha")) append(" alpha=").append(h.optDouble("alpha"))
-                                }
-                                AppState.addLog("[组件] ${h.optString("node")} → ${h.optString("comp")}$extra")
-                            }
-                        }
+                if (shell in LAB_ACCEL_SHELLS && tries.getOrPut("$tag|accel_$shell", { 0 }) == 0) {
+                    tries["$tag|accel_$shell"] = 1
+                    val spd = runCatching {
+                        AgentApi.obj("labSpeedupAnim", listOf<Any?>(50.0), timeoutMs = 4_000L)
+                    }.getOrNull()
+                    if (spd != null) {
+                        AppState.addLog("[加速] $shell Animator=${spd.optInt("count")} speed=50（${spd.optString("err")}）")
                     }
                 }
             }
@@ -1842,12 +1805,9 @@ object MazeLoop {
      *  ★2026-11-14（用户）：2 → 4 —— 这页点中心只是推进，多点几下无害。 */
     private const val REWARD_CENTER_MAX = 4
 
-    /** ★cs128：结算尾段探针的目标壳类（每个**新顶框类**只探一次；见主循环探针块注释） */
-    private val LAB_TAIL_PROBE_SHELLS = setOf(
-        "DialogAnimationViewer", "DialogCommonFullSize", "DialogCommonBig",
-        // ★2026-11-22：加结算②屏（滚分）——排查"按钮抢在滚分结束前出现 ⇒ 看不到分数"
-        "DialogLabyrinthResult",
-    )
+    /** ★结算尾段「壳内 Animator 加速」的目标壳类（每个**新顶框类**只设一次；见主循环加速块注释）。
+     *  ⚠2026-12-05：原 cs128 `probeShell` 探针已删，只剩这两个真的会被 `labSpeedupAnim` 压速的壳。 */
+    private val LAB_ACCEL_SHELLS = setOf("DialogAnimationViewer", "DialogLabyrinthResult")
 
     /** ★刷开局算好的**每区最优路线**（`RerollState` 的 `routePerArea`）：移动分支要用它，
      *  不能再只在开局那一次传（见 [handleMove] 里的说明）。 */
@@ -4466,6 +4426,35 @@ object MazeLoop {
     private suspend fun dlgBoxNow(): JSONObject? =
         runCatching { AgentApi.labDlgBox() }.getOrNull()?.takeIf { it.optBoolean("ok") }
 
+    /**
+     * 商店箱体探针：**一次快照**同时给 `top` 和"这一下生效了没"。
+     *
+     * ★★2026-12-04（用户："如果捕获信息有误，可以先改"）：原来这里用 `readTop` 返回字符串，
+     *   把两种完全不同的情况压成同一个 `""`：
+     *     · `labDlgBox` 正常应答「没有对话框」（`path=no-top-dialog`）
+     *     · RPC 读失败 / agent 内部异常（`path=err`、无回包）
+     *   再配上 `unknownTop=""`，`TapCheck` 会把它们**全部**当读失败 `continue` ⇒
+     *   `reached` 里那句"框消失 = 生效"**永远走不到**，只剩"换成另一个框（ptr 变）"能判成功；
+     *   反过来真·读失败时又会白探满整个窗口。现在按 `path` 分开判，读失败只算"还没离开"。
+     */
+    private suspend fun boxProbe(basePtr: String): TapCheck.Probe {
+        val r = runCatching { AgentApi.labDlgBox() }.getOrNull()
+            ?: return TapCheck.Probe("!read", false)
+        val path = r.optString("path")
+        if (path == "err" || (path.isEmpty() && !r.optBoolean("ok"))) {
+            return TapCheck.Probe("!read", false)          // 读失败 ≠ 离开
+        }
+        if (path == "no-top-dialog") return TapCheck.Probe("", true)   // 真没有框了 ⇒ 生效
+        val ptr = r.optString("ptr")
+        val closing = r.optBoolean("closing")
+        return TapCheck.Probe(
+            top = if (closing) "" else ptr,
+            left = closing || ptr.isEmpty() || ptr != basePtr,
+            // 诊断串便宜（同一次读取里就有），超时日志会带出来
+            diag = "proc=${r.opt("proc")} out=${r.opt("outStarted")}/${r.opt("outFactor")}",
+        )
+    }
+
     /** `labDlgBox.buttons[]` → { 槽位名 → (x,y) } */
     private fun boxButtonMap(box: JSONObject?): Map<String, Pair<Int, Int>> {
         val m = HashMap<String, Pair<Int, Int>>()
@@ -4540,11 +4529,24 @@ object MazeLoop {
         val basePtr = base.optString("ptr")
         var saidFallback = false
 
-        // ── 直调（给了 pathKey 才用）：成功返回 true；失败退回"现取坐标 + 点击" ──
-        suspend fun pressDirect(): Boolean? {
+        // ── 直调（给了 pathKey 才用）：DONE = 已投；**只有确定没投**才退"现取坐标 + 点击" ──
+        suspend fun pressDirect(): TapCheck.PressOut? {
             val key = pathKey ?: return null
             val pr = runCatching { AgentApi.labPathPress(key) }.getOrNull()
-            if (pr?.optBoolean("ok") == true) return true
+            val out = TapCheck.outcome(pr)
+            if (out == TapCheck.PressOut.DONE) return out
+            if (out == TapCheck.PressOut.UNCERTAIN) {
+                // ★2026-12-04（用户）：这一发"可能已投"（投递超时/无回包）⇒ **绝不退坐标** ——
+                //   它可能已经在游戏线程的队列里，补一发就是同一个按钮打两次（商店=买两次）。
+                if (!saidFallback) {
+                    saidFallback = true
+                    AppState.addLog(
+                        "$logPrefix：$what 直调结果不确定（$key / " +
+                            "${pr?.optString("err").orEmpty().ifEmpty { "无回包" }}）→ 不补坐标，交给页面判据",
+                    )
+                }
+                return out
+            }
             if (!saidFallback) {
                 saidFallback = true
                 AppState.addLog(
@@ -4556,7 +4558,8 @@ object MazeLoop {
             if (b.optString("ptr") != basePtr) return null   // 已经换框/关掉 ⇒ 不点
             if (b.optBoolean("closing")) return null
             val hit = pickBoxBtn(b, keys) ?: return null
-            return tap(input, hit.second, hit.third, "$logPrefix：$what")
+            return if (tap(input, hit.second, hit.third, "$logPrefix：$what")) TapCheck.PressOut.DONE
+            else TapCheck.PressOut.NOT_SENT
         }
 
         // ── 坐标（没给 pathKey 时用）──
@@ -4574,24 +4577,13 @@ object MazeLoop {
         //   原来那行「商店：X → 点「按钮」#N」是同一次点击的第二次记录。
         // ★2026-11-12（用户）：**不再自己实现"首拍只读不点"** —— 统一交给 [TapCheck.run] 的
         //   `skipFirstHits`（与特别装备「全部」行同一套能力）；本函数只提供"点哪个按钮 + 什么算框没了"。
-        //   判据：这个框 **开始消失**（`closing`）或换成别的框（ptr 变），都算这一下生效。
+        //   判据：这个框 **开始消失**（`closing`）、**真没框了**（`path=no-top-dialog`）或换成别的框
+        //   （ptr 变）都算这一下生效；读失败不算（见 [boxProbe]）。
         return tapAndCheck(
             input, 0, 0, "$logPrefix：$what",
             from = setOf(basePtr),
             retries = SHOP_ANIM_TAP_MAX,
-            readTop = {
-                val b = dlgBoxNow()
-                when {
-                    b == null -> ""                                  // 没有对话框 = 已经关掉
-                    // ★2026-11-13 同拍对比实测：`labDlgBox` 与 `labDlgClosing` 读到的完全一致，
-                    //   `st=0`（退出 tween 从未启动）、`proc` 恒 1 ⇒ 通用提示框没有可用的"点生效"信号。
-                    //   只能靠 **框消失 / ptr 变化**（下面的 reached）判，closing 留着无害。
-                    b.optBoolean("closing") -> ""
-                    else -> b.optString("ptr")
-                }
-            },
-            unknownTop = "",
-            reached = { p -> p.isEmpty() || p != basePtr },
+            probeState = { boxProbe(basePtr) },
             // ★2026-11-13（用户）：**回到原来的点击频率** —— 这些框没有"点生效"信号，
             //   接受偶尔多点一下（比等 1.2s 值得）。间隔 = settle 120ms + 6×60ms 探测 ≈ 500ms，
             //   最多 [SHOP_ANIM_TAP_MAX] 次；框一消失立刻走，不会真的点满。
@@ -5404,14 +5396,31 @@ object MazeLoop {
                         val cidx = res.index
                         val pkey = (if (kind == "门票") "SelectTicket|Ticket" else "SelectRole|Role") + cidx
                         val pr = runCatching { AgentApi.labPathPress(pkey) }.getOrNull()
-                        if (pr?.optBoolean("ok") == true) {
+                        val out = TapCheck.outcome(pr)
+                        if (out == TapCheck.PressOut.DONE) {
                             xyOk++   // ★直调成功也算"点出去过"（lastSelTaps/viaTree 兜底依赖它）
-                            return@press true
+                            return@press TapCheck.PressOut.DONE
                         }
                         // ★★2026-11-20（用户）：直调失败 = **时机/条件不对的信号**（最常见「不在屏内」
                         //   = 按钮还在滑入动画），不是回退坐标的理由。坐标点击才会点穿/点错——
                         //   在错误时机退回坐标硬点是意外来源。⇒ 这一拍返回 null（不消耗 retries），
                         //   等下一拍落位后重试直调；连续 6 拍都不行则 tapAndCheck 收工、外层重进重决策。
+                        // ★2026-12-04：**可能已投（UNCERTAIN）绝不能重投** —— 选卡是提交类，重复提交
+                        //   会把这个选择提交两次；只允许等页面判据（返回 null，不消耗 retries 也不重投）。
+                        if (out == TapCheck.PressOut.UNCERTAIN) {
+                            xyNull++
+                            if (xyNull <= 3) {
+                                AppState.addLog(
+                                    "$kind：路径直调结果不确定（$pkey / ${pr?.optString("err").orEmpty().ifEmpty { "无回包" }}）" +
+                                        "→ 不重投，只等页面判据",
+                                )
+                            }
+                            // ★★2026-12-04：必须**把这一档传出去**。原来这里 `return null`，
+                            //   而 `null` 在 TapCheck 里只是"这拍跳过、不消耗 retries"⇒ 下一拍会再投一次，
+                            //   与注释"不重投"正好相反（选卡是提交类，重复提交 = 205 同源风险）。
+                            //   传 UNCERTAIN ⇒ TapCheck 只探不投，窗口结束按已投收工。
+                            return@press TapCheck.PressOut.UNCERTAIN
+                        }
                         xyNull++
                         // ★2026-11-20（用户）：只在头 3 次失败时提示，避免同一页刷屏（曾一次刷 7 行）
                         if (xyNull <= 3) {
@@ -5793,7 +5802,7 @@ object MazeLoop {
                 expect = setOf("DialogCommonSmall"),
                 expectTimeoutMs = 2_500L,
                 retries = 3, probe = 2,
-                pressFn = { AgentApi.pressPanel(nk)?.optBoolean("ok") == true },
+                pressFn = { TapCheck.outcome(AgentApi.pressPanel(nk)) },
                 pressMax = 1,
                 // 兜底：个别节点不弹确认框、点了直接进页面/战斗（此时阶段1 也算到达）
                 arrived = suspend@{ tp: String ->
@@ -5812,7 +5821,7 @@ object MazeLoop {
                         expectTimeoutMs = 4_000L,
                         retries = 2, probe = 3,
                         pressFn = {
-                            AgentApi.labPathPress("MoveConfirm|TwoButtonRight")?.optBoolean("ok") == true
+                            TapCheck.outcome(AgentApi.labPathPress("MoveConfirm|TwoButtonRight"))
                         },
                         pressMax = 1,
                         // 兜底：确认后直接进战斗（没有预览页）
@@ -6048,7 +6057,17 @@ object MazeLoop {
             pressFn = press@{
                 val pkey = "SelectRelic|Relic" + k
                 val pr = runCatching { AgentApi.labPathPress(pkey) }.getOrNull()
-                if (pr?.optBoolean("ok") == true) return@press true
+                val out = TapCheck.outcome(pr)
+                if (out == TapCheck.PressOut.DONE) return@press TapCheck.PressOut.DONE
+                // ★2026-12-04：可能已投（投递超时/无回包）⇒ **不许退坐标**（遗物选择是提交类，
+                //   补一下就是替玩家多提交一次选择）；交给页面判据，外层按实际页面继续。
+                if (out == TapCheck.PressOut.UNCERTAIN) {
+                    AppState.addLog(
+                        "选择遗物：路径直调结果不确定（$pkey / ${pr?.optString("err").orEmpty().ifEmpty { "无回包" }}）" +
+                            "→ 不补坐标（可能已投）",
+                    )
+                    return@press TapCheck.PressOut.UNCERTAIN
+                }
                 AppState.addLog(
                     "选择遗物：路径直调失败（$pkey / ${pr?.optString("err").orEmpty().ifEmpty { "无回包" }}）→ 退回坐标点击",
                 )
@@ -6060,7 +6079,8 @@ object MazeLoop {
                     idx = k,
                 ) ?: if (dx in 0 until scrW && dy in 0 until scrH) dx to dy else null
                 if (xy == null) return@press null
-                tap(input, xy.first, xy.second, "选择遗物：${c.opt("rewardId")}")
+                if (tap(input, xy.first, xy.second, "选择遗物：${c.opt("rewardId")}")) TapCheck.PressOut.DONE
+                else TapCheck.PressOut.NOT_SENT
             },
             // ★2026-11-24 跨轮去重：同一张遗物卡 60s 内只提交一次（外层重入不再投）
             dedupeKey = "selectRelic@${c.opt("rewardId")}@$n",
@@ -7359,7 +7379,8 @@ object MazeLoop {
                     //   ③页的排序项是 `PartsUnitSortTypeToggle`，agent 侧会自动改走无参 `OnClick()`。
                     if (!exeqDirectOk) {
                         // 直调已判定不可用（旧版 agent）⇒ 退回坐标点击
-                        return@xyAt tap(input, act.btn.optInt("x"), act.btn.optInt("y"), rule.what)
+                        return@xyAt if (tap(input, act.btn.optInt("x"), act.btn.optInt("y"), rule.what))
+                            TapCheck.PressOut.DONE else TapCheck.PressOut.NOT_SENT
                     }
                     // ★★2026-11-22（实机探测确认）：复选框是 `UIToggle`（GameObject "Toggle"），
                     //   直调 `CustomUIButton.onClick` **不切 value**（连点 3 次仍 false）——
@@ -7369,19 +7390,39 @@ object MazeLoop {
                         val r = runCatching {
                             AgentApi.obj("labExCheckSet", listOf<Any?>(want), timeoutMs = EXEQ_READ_FULL_MS)
                         }.getOrNull()
-                        if (r?.optBoolean("ok") == true) return@xyAt true
+                        val rOut = TapCheck.outcome(r)
+                        if (rOut == TapCheck.PressOut.DONE) return@xyAt rOut
+                        // ★2026-12-04：勾选是**开关**，不确定时补坐标会把状态翻回去 ⇒ 只等不点
+                        if (rOut == TapCheck.PressOut.UNCERTAIN) {
+                            AppState.addLog(
+                                "特别装备：勾选直调结果不确定（${r?.optString("err").orEmpty().ifEmpty { "无回包" }}）" +
+                                    "→ 不补坐标（可能已生效）",
+                            )
+                            return@xyAt rOut
+                        }
                         AppState.addLog(
                             "特别装备：勾选直调失败（${r?.optString("err").orEmpty().ifEmpty { "无回包" }}）→ 退回坐标点击",
                         )
-                        return@xyAt tap(input, act.btn.optInt("x"), act.btn.optInt("y"), rule.what)
+                        return@xyAt if (tap(input, act.btn.optInt("x"), act.btn.optInt("y"), rule.what))
+                            TapCheck.PressOut.DONE else TapCheck.PressOut.NOT_SENT
                     }
                     val pr = AgentApi.labExPress(rule.btnKey, sess.tapBtnId, timeoutMs = EXEQ_READ_FULL_MS)
                     // ★`pressTwoPhase` 返回轮询后的最终结果（ok/via/err），没有 queued
-                    if (pr?.optBoolean("ok") == true) {
+                    val out = TapCheck.outcome(pr)
+                    if (out == TapCheck.PressOut.DONE) {
                         exeqDirectFail = 0
                         // ★2026-11-20：最后一击「装备确定」直调确认成功 ⇒ 允许提前收工（不等容器消失）
                         if (act.isFinal) sess.finalPressOk = true
-                        return@xyAt true
+                        return@xyAt out
+                    }
+                    // ★2026-12-04：结果不确定（投递超时/无回包）⇒ 不补坐标、也不算"直调不可用"，
+                    //   这一拍只等（EX 的三连页点错一层就整套配错，比慢一点糟得多）。
+                    if (out == TapCheck.PressOut.UNCERTAIN) {
+                        exeqSay(
+                            sess,
+                            "直调结果不确定（${pr?.optString("err").orEmpty().ifEmpty { "agent 没回包" }}）→ 这一拍不补点",
+                        )
+                        return@xyAt null
                     }
                     if (++exeqDirectFail >= 2) {
                         exeqDirectOk = false
@@ -8042,7 +8083,7 @@ object MazeLoop {
      * 按组件指针直调 `onClick` 委托链，既快又不会点空；坐标点击在"两页叠在一起"时
      * 容易落到上层同位置的按钮上（实测把「挑战」点成了「战斗开始」）。
      *
-     * @return true = 这一下已经发出去了（直调或坐标兜底都算）
+     * @return DONE = 这一下已经发出去了（直调或坐标兜底都算）；NOT_SENT = 确定没投；UNCERTAIN = 可能已投
      */
     private suspend fun partyBtnOrTap(
         input: InputBackend,
@@ -8050,13 +8091,19 @@ object MazeLoop {
         x: Int,
         y: Int,
         what: String,
-    ): Boolean {
+    ): TapCheck.PressOut {
         val pr = runCatching { AgentApi.labPartyBtn(which) }.getOrNull()
         // ★`pressTwoPhase` 返回轮询后的最终结果（ok/via/err），没有 queued
-        if (pr?.optBoolean("ok") == true) return true
+        val out = TapCheck.outcome(pr)
+        if (out == TapCheck.PressOut.DONE) return out
         val err = pr?.optString("err").orEmpty().ifEmpty { "无回包" }
+        if (out == TapCheck.PressOut.UNCERTAIN) {
+            // ★可能已投 ⇒ 不退坐标（开战/切队重复提交的代价比重点一下大得多）
+            AppState.addLog("$what：直调结果不确定（$err）→ 不补坐标")
+            return out
+        }
         AppState.addLog("$what：直调失败（$err）→ 退回坐标点击")
-        return tap(input, x, y, what)
+        return if (tap(input, x, y, what)) TapCheck.PressOut.DONE else TapCheck.PressOut.NOT_SENT
     }
 
     /**
@@ -8074,9 +8121,20 @@ object MazeLoop {
         y: Int,
         what: String,
     ): Boolean {
+        val t0 = SystemClock.elapsedRealtime()
         val pr = runCatching { AgentApi.labPathPress(key) }.getOrNull()
-        if (pr?.optBoolean("ok") == true) return true
+        val out = TapCheck.outcome(pr)
+        val ms = SystemClock.elapsedRealtime() - t0
+        if (ms >= 300L) AppState.addLog("[diag] 直调 $what（$key）：${ms}ms（结果 $out）")
+        if (out == TapCheck.PressOut.DONE) return true
         val err = pr?.optString("err").orEmpty().ifEmpty { "无回包" }
+        // ★2026-12-04（用户）：**可能已投**（投递超时/无回包）⇒ 不退坐标。
+        //   它可能已在游戏线程队列里，退坐标补点 = 同一个按钮打两次；返回 true 让调用方
+        //   按实际页面继续（迷宫各处都是状态驱动，下一拍自会重读）。
+        if (out == TapCheck.PressOut.UNCERTAIN) {
+            AppState.addLog("$what：路径直调结果不确定（$key / $err）→ 不补坐标（可能已投）")
+            return true
+        }
         AppState.addLog("$what：路径直调失败（$key / $err）→ 退回坐标点击")
         return tap(input, x, y, what)
     }
@@ -8385,7 +8443,9 @@ object MazeLoop {
                             }
                             null
                         } else {
-                            pathPressOrTap(input, qKey, pFinal.first, pFinal.second, qWhat)
+                            // pathPressOrTap 内部已按三档处理（不确定时它也返回 true 且不补坐标）
+                            if (pathPressOrTap(input, qKey, pFinal.first, pFinal.second, qWhat))
+                                TapCheck.PressOut.DONE else TapCheck.PressOut.NOT_SENT
                         }
                     }
                 },
@@ -8616,7 +8676,13 @@ object MazeLoop {
             input, 0, 0, "小窗「关闭」→三选一",
             pressFn = {
                 val pr = runCatching { AgentApi.pressNode("^OneButtonWhite$", "dialog") }.getOrNull()
-                if (pr != null && pr.optBoolean("ok")) true else null
+                // ★2026-12-04：三档 —— 已投 = DONE；**可能已投 = UNCERTAIN（不重投，只等页面）**；
+                //   确定没投（框已在收起/名字没找到）= null 跳拍重试（不消耗 retries）。
+                when (TapCheck.outcome(pr)) {
+                    TapCheck.PressOut.DONE -> TapCheck.PressOut.DONE
+                    TapCheck.PressOut.UNCERTAIN -> TapCheck.PressOut.UNCERTAIN
+                    TapCheck.PressOut.NOT_SENT -> null
+                }
             },
             from = setOf(PAGE_SMALL),
             expect = setOf(PAGE_LAB_SELECTION),
@@ -8961,7 +9027,7 @@ object MazeLoop {
         scr: String,
         score: String,
         r: JSONObject,
-    ): suspend () -> Boolean? {
+    ): suspend () -> TapCheck.PressOut? {
         val dirKey = "$tag|dir_$scr"
         val coordKey = "$tag|coord_$scr"
         return {
@@ -8970,16 +9036,31 @@ object MazeLoop {
                 tries[dirKey] = 1
                 tries["$tag|dirat_$scr"] = nowS
                 val pr = runCatching { AgentApi.battleResultPress() }.getOrNull()
-                if (pr?.optBoolean("ok") == true) {
+                val out = TapCheck.outcome(pr)
+                if (out == TapCheck.PressOut.DONE) {
                     tries["$tag|rtaps"] = (tries["$tag|rtaps"] ?: 0) + 1
+                    if (pr != null) {
+                        AppState.addLog(
+                            "… 结算页「${jStr(pr, "label")?.ifEmpty { "?" } ?: "?"}」" +
+                                "（直调 ${jStr(pr, "compCls")?.ifEmpty { "CustomUIButton" } ?: "CustomUIButton"}）",
+                        )
+                    }
+                    TapCheck.PressOut.DONE
+                } else if (out == TapCheck.PressOut.UNCERTAIN) {
+                    // ★2026-12-04：**可能已投**（投递超时/无回包）⇒ 占住坐标档、**不做坐标兜底**。
+                    //   结算页是"两屏连续推进"的，补一次坐标就是多推一屏（直接跳过「关闭」）。
+                    //   这一屏从此只探测；真没推进就到 BOTH_SPENT 停手交人工。
+                    tries["$tag|rtaps"] = (tries["$tag|rtaps"] ?: 0) + 1
+                    tries[coordKey] = 1
+                    tries["$tag|coordat_$scr"] = nowS
                     AppState.addLog(
-                        "… 结算页「${jStr(pr, "label")?.ifEmpty { "?" } ?: "?"}」" +
-                            "（直调 ${jStr(pr, "compCls")?.ifEmpty { "CustomUIButton" } ?: "CustomUIButton"}）",
+                        "… 结算页「${if (scr == "close") "关闭" else "下一步"}」直调结果不确定" +
+                            "（${pr?.optString("err").orEmpty().ifEmpty { "无回包" }}）→ 不补坐标（可能已投），只等推进",
                     )
-                    true
+                    null
                 } else {
-                    // 没投出去（agent 报错/超时没回包）："直调后等推进"的窗口没有意义（压根没投）
-                    // ⇒ 把已投时刻回拨到窗口之外，下一轮 pressFn 直接走坐标兜底，不再干等 3s。
+                    // 确定没投（没找到按钮/不在屏内）："直调后等推进"的窗口没有意义 ⇒ 回拨到窗口之外，
+                    // 下一轮 pressFn 直接走坐标兜底，不再干等 3s。
                     // （agent cs128 给迷宫结算壳加了优先快查，首查 ~3.5s 的慢调用应基本消失）
                     tries["$tag|dirat_$scr"] = nowS - LAB_RESULT_DIRECT_WAIT_S
                     null
@@ -9013,16 +9094,16 @@ object MazeLoop {
                         tries["$tag|rtaps"] = (tries["$tag|rtaps"] ?: 0) + 1
                         AppState.addLog("迷宫结算：点了「$lab」(${pxy.first},${pxy.second})")
                         tap(input, pxy.first, pxy.second, "结算·$lab", learnKey = "settle|result")
-                        true
+                        TapCheck.PressOut.DONE
                     }
                 }
             } else {
-                // 直调+坐标都投过：再等 BOTH_SPENT 就停手（防永久空转）
+                // 直调+坐标都投过（或直调结果不确定、已占住坐标档）：再等 BOTH_SPENT 就停手（防永久空转）
                 val at = tries["$tag|coordat_$scr"] ?: 0
                 if (nowS - at >= LAB_RESULT_BOTH_SPENT_S &&
                     tries.getOrPut("$tag|bothstop_$scr", { 0 }) == 0
                 ) {
-                    AppState.addLog("[✗] 结算页直调+坐标都投过、${nowS - at}s 仍没推进 → 停手（这一页请人工点掉）")
+                    AppState.addLog("[✗] 结算页直调/坐标都投过（或直调结果不确定）、${nowS - at}s 仍没推进 → 停手（这一页请人工点掉）")
                     stopRequested = true
                 }
                 delay(400)                     // 同上：垫掉 null 跳拍额度，减少外层空转
@@ -9236,7 +9317,10 @@ object MazeLoop {
      * @return 包装后的 `pressFn`：读不到签名 / 同页已投过 ⇒ null（不消耗 retries）；
      *         真投递成功才记下签名。
      */
-    private fun oncePerResultPage(what: String, inner: suspend () -> Boolean?): suspend () -> Boolean? {
+    private fun oncePerResultPage(
+        what: String,
+        inner: suspend () -> TapCheck.PressOut?,
+    ): suspend () -> TapCheck.PressOut? {
         val fired = mutableSetOf<String>()
         return {
             val pg = runCatching {
@@ -9252,9 +9336,13 @@ object MazeLoop {
                 null                                  // ★同页已经投过 ⇒ 只探测，绝不重复 Execute
             } else {
                 val r = inner()
-                if (r == true) {
+                if (r == TapCheck.PressOut.DONE) {
                     fired += key
                     AppState.addLog("$what：直调投递（页=$key → 已记 ${fired.size} 页，此后同页不再投）")
+                } else if (r == TapCheck.PressOut.UNCERTAIN) {
+                    // ★结果不确定 = 可能已投进这一页 ⇒ 同样记下，避免本页重投（重复 Execute 会多推一屏）
+                    fired += key
+                    AppState.addLog("$what：直调结果不确定（页=$key）→ 按已投记账，此后同页不再投")
                 }
                 r
             }
@@ -9280,11 +9368,13 @@ object MazeLoop {
         input: InputBackend,
         wantWin: Boolean,
         what: String,
-    ): Boolean? {
+    ): TapCheck.PressOut? {
         val pr = runCatching { AgentApi.battleResultPress() }.getOrNull()
+        val out = TapCheck.outcome(pr)
         // ★`pressTwoPhase` 返回轮询后的最终结果（ok/kind/via/err），没有 queued
-        if (pr?.optBoolean("ok") == true) {
-            val kind = pr.optString("kind")
+        if (out == TapCheck.PressOut.DONE) {
+            val p = pr ?: return TapCheck.PressOut.UNCERTAIN
+            val kind = p.optString("kind")
             // 直调命中的页与调用方期望不符（要胜利页却读到失败页）⇒ 这一拍不点，交回外层重新认页
             if (wantWin && kind == "fail") {
                 AppState.addLog("$what：直调读到失败页（kind=fail）→ 与期望不符，本轮不点")
@@ -9297,16 +9387,22 @@ object MazeLoop {
                 AppState.addLog("$what：直调读到胜利页（kind=$kind）→ 与期望不符，本轮不点")
                 return null
             }
-            return true
+            return TapCheck.PressOut.DONE
         }
         val err = pr?.optString("err").orEmpty().ifEmpty { "无回包" }
-        // 直调不可用 ⇒ 退回"固定路径现读坐标再点"（同一套定位，只是投坐标）
+        // ★2026-12-04：**可能已投** ⇒ 不退坐标（结算页补一下就是多推进一屏）
+        if (out == TapCheck.PressOut.UNCERTAIN) {
+            AppState.addLog("$what：直调结果不确定（$err）→ 不补坐标（可能已投）")
+            return out
+        }
+        // 直调确定没投 ⇒ 退回"固定路径现读坐标再点"（同一套定位，只是投坐标）
         val xy = battleResultXY(wantWin) ?: run {
             AppState.addLog("$what：直调失败（$err），且固定路径也读不到坐标 → 本轮不点")
             return null
         }
         AppState.addLog("$what：直调失败（$err）→ 退回坐标点击")
-        return tap(input, xy.first, xy.second, what)
+        return if (tap(input, xy.first, xy.second, what)) TapCheck.PressOut.DONE
+        else TapCheck.PressOut.NOT_SENT
     }
 
     /**
@@ -10380,8 +10476,9 @@ object MazeLoop {
         probeState: (suspend () -> TapCheck.Probe)? = null,
         /** ★首点前先「只读不点」几拍（新页入场动画期间按钮坐标还在动）；见 [TapCheck.run] */
         skipFirstHits: Int = 1,
-        /** ★★直调执行器（2026-11-19）：给了它就**代替**坐标点击，重试/探针/判据全复用；见 [TapCheck.run] */
-        pressFn: (suspend () -> Boolean?)? = null,
+        /** ★★直调执行器（2026-11-19）：给了它就**代替**坐标点击，重试/探针/判据全复用；见 [TapCheck.run]
+         *  ★2026-12-04：返回 [TapCheck.PressOut]? —— 多一档"可能已投"，那一档**绝不退坐标**。 */
+        pressFn: (suspend () -> TapCheck.PressOut?)? = null,
         /** ★直调最多真投几次（默认 1，不可放开：2026-11-20 放开到 4 实测复现 205，见 [TapCheck.run]） */
         pressMax: Int = 1,
         /** ★跨轮持久去重 key（2026-11-24）：同 key 60s 内只投一次，见 [TapCheck.run] */
@@ -10593,14 +10690,20 @@ object MazeLoop {
         pathKey: String,
         what: String,
         readyXY: suspend () -> Pair<Int, Int>?,
-    ): Boolean? {
+    ): TapCheck.PressOut? {
         val pr = runCatching { AgentApi.labPathPress(pathKey) }.getOrNull()
-        if (pr?.optBoolean("ok") == true) return true
-        AppState.addLog(
-            "$what：路径直调失败（$pathKey / ${pr?.optString("err").orEmpty().ifEmpty { "无回包" }}）→ 退回坐标点击",
-        )
+        val out = TapCheck.outcome(pr)
+        if (out == TapCheck.PressOut.DONE) return out
+        val err = pr?.optString("err").orEmpty().ifEmpty { "无回包" }
+        // ★2026-12-04：可能已投（投递超时/无回包）⇒ 不补坐标，只等页面判据
+        if (out == TapCheck.PressOut.UNCERTAIN) {
+            AppState.addLog("$what：路径直调结果不确定（$pathKey / $err）→ 不补坐标（可能已投）")
+            return out
+        }
+        AppState.addLog("$what：路径直调失败（$pathKey / $err）→ 退回坐标点击")
         val xy = readyXY() ?: return null
-        return tap(input, xy.first, xy.second, what)
+        return if (tap(input, xy.first, xy.second, what)) TapCheck.PressOut.DONE
+        else TapCheck.PressOut.NOT_SENT
     }
     // ═══════════ 结束 ═══════════
 
@@ -11244,23 +11347,6 @@ object MazeLoop {
             bts.optJSONObject(i)?.optString("name")?.takeIf { it.isNotEmpty() }
         }
         AppState.addLog("[诊断] $where 按钮(${names.size})=${names.joinToString(",").take(300)}")
-    }
-
-    /** ★探针用：JSONArray 里的对象字段拼成紧凑字符串（字段名/名字 + 坐标） */
-    private fun jArrCompact(o: JSONObject, key: String, fields: List<String>): String {
-        val arr = o.optJSONArray(key) ?: return ""
-        val out = ArrayList<String>()
-        for (i in 0 until arr.length()) {
-            val it = arr.optJSONObject(i) ?: continue
-            val s = fields.joinToString("/") { f ->
-                jStr(it, f).ifEmpty {
-                    val n = (it.opt(f) as? Number)
-                    if (n != null && n.toDouble() % 1.0 == 0.0) n.toInt().toString() else jStr(it, f)
-                }
-            }
-            if (s.isNotBlank()) out.add(s)
-        }
-        return out.joinToString("、")
     }
 
     /** LTD（`labStatus.choices`）里的候选简报：`序号:rewardId`，最多 6 条 —— 遗物选择排障用。

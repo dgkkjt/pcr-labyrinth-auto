@@ -67,11 +67,16 @@ object Navigator {
         47 to "ButtonQuest",
     )
 
-    /** 通用弹窗里可以放心点的"确定/关闭"按钮名（PC 版 `MAZE_DIALOG_CONFIRM`） */
-    private val DIALOG_CONFIRM = listOf(
-        "OneButtonWhite", "OneButtonBlue", "TwoButtonRight",
-        "ThreeButtonRight", "TwoButtonCenter", "ThreeButtonCenter",
-    )
+    /**
+     * 通用弹窗里可以放心点的"确定/关闭"按钮名（PC 版 `MAZE_DIALOG_CONFIRM`）。
+     *
+     * ★★2026-12-03：**只留单键"关闭"类**，把 `TwoButtonRight`/`ThreeButtonRight`/`Two|ThreeButtonCenter`
+     *   全部剔除。原因（2026-12-02 04:47 实例）：失败页撤退的二重确认没点成、窗子留在屏幕上，**下一局**
+     *   的开局导航走到这里，按名字白名单直接按了 `TwoButtonRight`（=确认）—— 于是本应作废的局被
+     *   "有人替我们确认"了，还弹出结算页 10200 记进了新局。
+     *   语义上右键/中心键可能是"确认/有报酬/花钻石"，导航阶段**不该替用户按**：认不出来就停手报错。
+     */
+    private val DIALOG_CONFIRM = listOf("OneButtonWhite", "OneButtonBlue")
 
     const val TARGET_VIEW = 259
 

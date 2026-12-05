@@ -7120,6 +7120,90 @@ function labGuildCardsSnapshot() {
   return out;
 }
 
+/**
+ * ★★cs148（2026-12-03，用户）：公会选择页**按公会名直调「选择」按钮**。
+ *
+ * 为什么不需要"路径"也不需要"可见"：卡片的 `departureButton`（`PartsLabyrinthGuildSettingPlate+0x50`）
+ * 是对象字段里的 `CustomUIButton`，直接压它的 `onClick → EventDelegate.Execute` 即可，
+ * 与卡片是否完整露出、是否在屏幕内**无关** ⇒ 也不用 `fullyOnScreen` 过滤。
+ *
+ * ⚠前提：这张卡的 plate **已被 UIWrapContent 创建**（滚动池只实例化附近的卡）。目标公会不在池里时
+ *   这里会返回 `err=guild-not-found`，上层先设滚动条值（`labGuildScrollTo`）再重试。
+ *
+ * @param name 公会名（与卡上 `guildNameLabel` 比对，忽略空白；可传片段）
+ */
+function labGuildPress(name) {
+  const out = { ok: false, queued: false, guild: String(name || ""), card: null, btn: null, err: null };
+  try {
+    if (!g_il2cpp) { out.err = "il2cpp 未就绪"; return out; }
+    const vm = _viewManagerInst();
+    const cv = (vm && !vm.isNull()) ? vm.add(0x110).readPointer() : ptr(0);
+    if (!ptrOk(cv)) { out.err = "no-view"; return out; }
+    if (!/ViewLabyrinthGuildSetting/i.test(klassNameOf(cv))) { out.err = "not-guild:" + klassNameOf(cv); return out; }
+    const ctrl = cv.add(0xD0).readPointer();
+    if (!ptrOk(ctrl)) { out.err = "controller 为空"; return out; }
+    const scroll = ctrl.add(0x20).readPointer();
+    if (!ptrOk(scroll)) { out.err = "scroll 为空"; return out; }
+    const wrap = scroll.add(0x30).readPointer();
+    const trs = [];
+    if (ptrOk(wrap)) {
+      const mc = wrap.add(0x58).readPointer();
+      if (ptrOk(mc)) {
+        const n = _listCount(mc);
+        for (let i = 0; i < n && i < 20; i++) {
+          try { const tr = _listItem(mc, i); if (ptrOk(tr)) trs.push(tr); } catch (e) {}
+        }
+      }
+    }
+    if (trs.length === 0) {
+      try {
+        const sgo = _inv(scroll, "get_gameObject");
+        if (ptrOk(sgo)) {
+          const cn = _inv1i(sgo, "get_childCount") | 0;
+          for (let i = 0; i < cn && i < 20; i++) {
+            try { const tr = _inv1o(sgo, "GetChild", i); if (ptrOk(tr)) trs.push(tr); } catch (e) {}
+          }
+        }
+      } catch (e) {}
+    }
+    const cardKlass = findClass("PartsLabyrinthGuildSettingPlate");
+    if (!cardKlass || cardKlass.isNull()) { out.err = "no-card-class"; return out; }
+    const want = String(name || "").replace(/[\s\u3000\n]/g, "");
+    let hitCard = null, hitBtn = ptr(0), hitName = null;
+    for (const tr of trs) {
+      try {
+        const g = _inv(tr, "get_gameObject");
+        if (!ptrOk(g)) continue;
+        let card = _compSelf(g, cardKlass);
+        if (!ptrOk(card)) card = _compInChildren(g, cardKlass);
+        if (!ptrOk(card)) continue;
+        let gn = "";
+        try { const lbl = card.add(0x40).readPointer(); if (ptrOk(lbl)) gn = _str1(_inv(lbl, "get_text")) || ""; } catch (e) {}
+        const gnn = gn.replace(/[\s\u3000\n]/g, "");
+        if (!gnn || (want && gnn.indexOf(want) < 0)) continue;
+        const b = card.add(0x50).readPointer();          // departureButton
+        if (!ptrOk(b)) continue;
+        hitCard = card; hitBtn = b; hitName = gn;
+        break;
+      } catch (e) {}
+    }
+    if (!hitCard) { out.err = "guild-not-found:" + want; return out; }
+    out.card = String(hitCard);
+    out.btn = String(hitBtn);
+    out.guild = hitName;
+    if (!_dispInstall()) { out.err = "派发钩子装不上" + (g_disp.err ? "：" + g_disp.err : ""); return out; }
+    g_pressRes = null;
+    g_dispQ.push(function () {
+      const r = { ok: false, queued: false, type: "guildPress", guild: hitName, card: String(hitCard),
+                  btn: String(hitBtn), via: null, ex: null, err: null };
+      try { _pressCompNow(hitBtn, false, r); } catch (e) { r.err = "" + e; }
+      g_pressRes = r;
+    });
+    out.queued = true;
+    return out;
+  } catch (e) { out.err = String(e); return out; }
+}
+
 function _exeqButtons(rootTr, only) {
   const out = [];
   if (!rootTr || rootTr.isNull()) return out;
@@ -7594,7 +7678,7 @@ function labExEquipTop() {
 //   g_animSetSpeed / g_animSetSpeedCls：Animator.set_speed 方法指针按 class 缓存，只 findMethod 一次
 const g_mapSpeedCache = {};
 let g_animSetSpeed = null, g_animSetSpeedCls = null;
-const JS_BUILD = "cs146";   // ★cs146（2026-12-02）：新增 `labMapRetireBtn` —— 地图 HUD「撤退」**轻读取**直调（ViewLabyrinthMap → GetComponentInChildren(PartsLabyrinthMapInformation) → onClickRetireButton，零遍历）；原先按名字直调走整树遍历（600+ 节点 ≈2.2s/次，实测撤退链 2270/2277/2288ms）。★cs145（2026-11-29）：`footer` 根**彻底去掉缓存** —— 新增 `_footerCandidates()`，每次调用现算 `UI Root` 下的 `PartsFooter*` 候选（2 次 get_parent + 十几次 GetChild，十几 ms），`_findNodeP` **逐个候选扫**、命中即停。缓存版本会指到别的视图的 PartsFooter（名字对、里面没按钮）⇒ `冒险` 四根全 0、退化整树 821ms + 坐标点。★cs144（2026-11-29）：`_findNodeP` 在 `footer` 根"没命中"时**丢弃缓存重解析一次** —— 实测 HOME 上四根全 0 的根因是 `g_footerTr` 指向另一个视图的 PartsFooter（子树非空但没有目标按钮，cs139 的"子树非空"校验挡不住）。★cs143（2026-11-29）：`footer` 定位加**诊断日志**（`[footer] 拿不到 PartsFooter {…}` 打出 vm/view/父名/UI Root/子节点清单），定位 HOME 上为什么四根全 0。★cs142（2026-11-29）：`footer` 根改**结构定位** —— 原来靠一次 `_walkNodes()` 全树按名字找 `PartsFooter`，树没建好/遍历失败就返回 null ⇒ HOME 上 `pressByName` 四根全 0、退回 `findList 821ms` + 坐标点。现在优先走 `当前View.get_parent`(=ViewsArea) → `get_parent`(=UI Root) → 子节点里找 `PartsFooter`（4~6 次调用），全树只作最后兜底。★cs141（2026-11-28）：新增 `pressEnsure` —— 直调派发钩子**提前预热**（实测第一次 pressNode 因钩子未装而失败，调用方退化到全树查找+坐标点）。★cs140（2026-11-28）：新增 `pressStartBtn` —— 259「出发」按钮的 GameObject（labyrinth_thumb_start）上没有按钮组件，真按钮在 `ViewLabyrinthTop.challengeButton(+0xE8).Button(+0x10)`（CustomUIButton）⇒ 按字段直调，不再靠坐标点（实测坐标点在原生页盖住时全打空）。同时把 `_pressNow` 的触发段抽成 `_pressCompNow` 复用。★cs139（2026-11-28）：`_subtreeRoot("footer")` 的缓存加"还活着吗"校验 —— 回标题再登录后 `g_footerTr` 可能仍指着上一局的旧 PartsFooter（子树无活跃节点）⇒ `findNode/pressNode(footer)` 全 0、`冒险` 退化成整树查找+坐标点（实测 64 次里只有 3 次直调成功）。现在命中缓存前先走一遍子树，空就丢弃重找。★cs138（2026-11-24）：购买确认框加 4 条结构路径(ShopBuyInfo|ItemName/Top/CoinBefore/CoinAfter) + labLabelAt RPC 只读文本，供点确认前做"清单 vs 框内展示"一致性校验。★cs137（2026-11-22）：labExCheckSet 探测定案——set_value(v) 后必须再触发按钮 onClick(onChangeToggleValue) 才真正生效（之前只 set_value⇒显示勾了但游戏没替换装备/没记住）。★cs136：labExCheckSet 回退 set_value（Set 触发 onChange 出问题）；换区加速回退 inAnimation 上升沿触发（区尾节点触发实测没生效）。★cs135：①labExCheckSet 改 UIToggle.Set(bool) 触发 onChange（set_value 不走事件⇒游戏不记住勾选）；②换区加速挪到主循环所有 continue 之前（区尾 BOSS 节点不经过 handleMove）。★cs134：删临时 labVictoryProbe；换区加速的 set_speed 方法指针按 class 缓存、去掉 get_speed 读回。★cs133：labVictoryProbe 写 motionSpeed 改用开头已验证有效的 mo（cs131 重取拿到未建好的新 PlayData）。★cs132：labMapTransitionSpeed 加指针缓存（应对转场组件动态创建、旧区结束提前播）。★cs131：labVictoryProbe 实验写 FlMotion._motionSpeed@0xFC 并读回验证。★cs130：labMapTransitionSpeed 扩成换区三段（trans/area/result）一起设速。★cs129：①labMapTransitionSpeed 改直读 AnimatorFunction+0x20 字段（原 get_animator 大小写错 ⇒ no-animator）；②labVictoryProbe 改探 DialogFlatoutPlayer（Flatout 引擎，原找 VictoryAnimation 错类）。★cs128（0.7.12 首局实测复盘）：①lab 屏判定改**真同源**（直接复用 labResultSnapshot().which——cs127 硬编码 +0x248/+0x250 读错套偏移，②屏仍被判成「下一步」白投）；②battleResultPathBtn 头部对 DialogLabyrinthResult 壳优先快查（此前 a~g 全 miss ~3.5s，把 app 侧 4s 直调窗口耗光 ⇒ 直调投不出去）。★cs126：isExecChoiceAnimation 闸门首版 + 跳过 spineDrama 闸门（22:44 实测早点选卡 → EVENT_EFFECT 卡死 60s+）。★cs125（2026-11-22）：新增 labSpeedup —— LabyrinthDefineData 单例演出时长压到 0.05s（②屏滚分/三块逐个/关闭按钮等待/宝箱落下），替代"结算后点屏幕中央"的盲点加速。★cs121（2026-11-20）：`labMapBusy` 补充诊断信号 —— `PartsLabyrinthMapTransition+0x28 inAnimation`（**换区过渡动画真实播放标志**）+ partsMap/phase/anim 的 active + isMapViewMode/isMoveEventNotFired/isForcePlayPanelClear。★cs120（2026-11-20）：`labCharaPagePress` 支持**uid 数组** —— 同一个游戏线程任务里连续点完（仿编组页"一次全点"），3 个角色从 ~845ms 降到 ~200ms。★cs119（2026-11-20）：新增 `labMapBusy` —— 读 `ViewLabyrinthMap` 的协程句柄 +0x100 unitMoveIE / +0x108 areaChangeMapSlideIE（**换区动画**）/ +0x110 mapModeFinish，动画期间不点节点/不重复点确认。★cs118（2026-11-20）：新增 `labShopScrollTo(v)` —— `DialogLabyrinthShop+0x100 controller.SetScrollBarValue(v)`，4 层 3×3 商店用 1.0 滚到底再直调第 3 行（替代真实 swipe）。★cs117（2026-11-20）：开局选角色页直调 `labCharaPagePress(kind,uid)` —— 卡片走 `onClickUnitIconCallback(IUnitIcon)`、「去邀请」走 `onClickDecideButton()`，按 uid 在滑窗内定位、不投坐标。★cs116（2026-11-20）：新增 `labMoveReady` —— 按 `PartsLabyrinthPanel+0x90 panelState==4` 判"地图上至少有一个可前往节点"（真·回到地图，解决事件结算空窗期误判）。★cs115（2026-11-20）：`_evFindLive(needList)` —— 跳过按钮不再要求"卡片列表非空"（演出页列表可能为空，原来会掉回文本搜索+tap）。★cs114（2026-11-20）：事件页直调 —— `labEventPress(i)` 按卡片 selectButton(+0x80) 指针触发 onClick、`labEventSkip()` 按 dramaSkipButton(+0x160) 字段直取，屏外一律拒（不再文本搜索/坐标 tap）。★cs113（2026-11-20）：回退 cs112——实测屏外(decideY=819)直调虽能触发却把卡片卡在动画里⇒补点⇒205，恢复"不在屏内就拒"+Kotlin 层 !onScreen 等落位闸门双保险。★cs112（2026-11-20，已回退）：去掉"不在屏内就拒"。★cs111（2026-11-20）：补 4 层 3×3 商店第 3 行 `ShopBuy|Buy2_0/1/2` 直调路径（不上滑直调 r2c1/r2c2）。★cs110（2026-11-19）：**并入 feat/direct-trigger**（直调 pressNode / pathTrace / 编组直调 / 商店直调）+ 保留 master 的 failnext 与"每候选都带路径"。★cs109（2026-11-19）：补 BOSS 胜利页样本 + 与普通战的差异注释（普通战 NextButton 直调假成功、必须 tap；BOSS 两页直调真有效）。★cs108（2026-11-19）：补 BOSS 失败页样本注释（`DialogLabyrinthExResult` + 「重新挑战」+ onExit 直调成功）。★cs107（2026-11-19）：编组页**滚动预热** `labPartyScrollPrime`（进页面后 SetScrollBarValue 0.5→0.9，把虚拟池格子累积创建出来，之后 add 任意角色不用再滚）。★cs106（2026-11-18）：**撤人改从队伍区（`plate+0xC8`）取 UnitIcon** —— 不依赖虚拟角色池是否滚到目标，5 人常驻可见；`_partyWarm` 按 kind 分别扫队伍区/池子。★cs105（2026-11-18）：编组页批量直调**去掉每件固定开销** —— `partyUnitIdOfIcon` 类名按类指针缓存、`_partyPressIcon` 复用批次 abs（不再每件 `_partyAbs` 重扫子树）、预热凑齐目标即停、`wasChecked` 改为 `opts.checked` 才回读；日志加 `msAbs/msWarm/msPick/msPress`。★cs104（2026-11-18）：编组页加/减角色改**串行链 + 帧级间隔（`job.notBefore`）+ 预热 + 批次内 abs/uid 复用**（`labPartyPress`，5 人 200~300ms、无重复）；`pressNodePoll` 尊重队列自标的 `pending`；`_findMethodNP` 记忆化。★cs103（2026-11-18）：**特别装备三连页直调** —— `labExPress(key)` 按页内语义定位后压 `CustomUIButton.onClick`/无参 `OnClick()`（③页排序项是 `PartsUnitSortTypeToggle`，走后者）；`labExBtn` 的按钮对象新增 `btnPtr`（组件指针）；新增 `labPartyBtn(decide|cancel|exequip)`。★cs102（2026-11-18）：编组页**加/减角色直调**（`labPartySlots` 轻读 + `labPartyPress`）—— 加 → `PartsPartyEditScrollController.onClickUnitIcon(UnitIcon)`，减 → `PartsPartyEditPlate.onClickUnitIcon(UnitIcon)`；全程按 unitId 定位、参数必须是 UnitIcon、定位在游戏线程内做；已选状态读 `CheckIcon(+0x88).active`。★cs101（2026-11-16）：地图节点改为**按 BlockId 直调**（`pressPanelStart`/`panelLocate`，复用 `_moveLocate` 定位，UIButton.onClick 优先、`onPanelButtonClick` 兜底）。★cs100（2026-11-15 · feat/direct-trigger）：新增 `pressNodeStart/pressNodePoll/pressState` —— **直调按钮**（常驻派发钩子挂 UICamera.Update + onClick→EventDelegate.Execute，两段式 RPC，替代 root 点击的第一步，尚未接入 MazeLoop）。★cs99（2026-11-12）：`labStartBtn` 取 Transform 改走 `Component.m_GameObject(+0x10)` → `GameObject.get_transform`（直接 `Component.get_transform` 实测 no-tr），并回传 btnCls/goCls/trCls 诊断。★cs98（2026-11-12）：新增 `labStartBtn` —— 259「出发」按钮字段直取（`ViewLabyrinthTop.challengeButton +0xE8` → 坐标，零遍历、零学习）。★cs97（2026-11-12）：新增 `_subtreeRoot("footer")` —— 底部导航层 `UI Root/ViewsArea/PartsFooter(Clone)`（HOME 的 `ButtonQuest` 父链实测），导航不再走整树兜底。★cs96（2026-11-12）：`findListPath` 支持**无根**（从 DialogArea 一路 get_parent 到 UI 顶）—— 用来定位"不在 view/layer/dialog/top 里"的按钮（HOME 的 `ButtonQuest` 各根全 0）。★cs95（2026-11-11）：`initIl2Cpp` 以 **domain 可用**（`il2cpp_domain_get()` 非空）作为就绪判据 —— 映射≠初始化完成；配合注入侧去掉固定 6s 静置，改由 agent 轮询就绪（Kotlin 最多等 30s）。★cs94（2026-11-11）：商店 slots **收全部** PurchaseButton（不再只收 onscreen）——屏外/半露按钮被丢会令槽位序号错位，`vis` 改按面板裁剪区判定。★cs93（2026-11-11）：`_topDialogGo(preferOverlay)` —— 商店链优先取叠加在 `DialogLabyrinthShop` 之上的确认框（商店节点索引反而更大，会把「购买完毕/角色加入」盖掉）。★cs92（2026-11-11）：新增 `labShopItems` —— 只读货架 lineup 字段（rewardId/price/isSold/availability，3~5ms），给「买完链内确认已售」用。★cs91（2026-11-11）：新增 `labDlgKids` —— 只读 DialogArea 全部直接子节点名+active，排查「角色加入」框为何不被 `_topDialogGo` 识别。★cs90（2026-11-11）：labShop 增 `resetCount` —— 读 LabyrinthTempData.ShopResetCount(+0x128)，判断本店**已刷几次**（get_resettableNum 刷新后不减，更像"上限"）。★cs89（2026-11-10）：新增 `labDlgBox` —— 弹窗箱体轻读（指针 + 关闭/出现 tween + 7 个按钮槽位，~5~8ms），给商店「新框出现 → 点确认 → 开始消失 → 下一个框」动画链用。★cs88（2026-11-10）：商店读取**不再用跨轮实例缓存** —— 每拍从当前最上层对话框现取 `_compSelf/_compInChildren`（刷新后不再读到刷新前的货架）；顶层是商店但 lineup 未填 ⇒ 直接回未就绪、不回退旧实例。★cs87（2026-11-10）：新增 `labDlgPair` —— 通用确认框**出现**轻读（`_topDialogGo` 的 GameObject 指针 + TwoButtonLeft/Right，2~4ms），给"点地图节点 → 是否前往"两步确认用。★cs86（2026-11-09）：`labGuildCards` 增加 `W`/`H`（屏幕宽高）—— 上层据此过滤**右越界**的卡（实测拉比林斯 x=2447 > 1920 被当成可见 ⇒ 点出去白等 1.8s）。★cs85（2026-11-09）：`labGuildCards` 不再用 `_ndXY.onscreen` 丢坐标 —— 半露卡（最左那张）的 departureButton 会投影到 x<0，之前被当成"不在可见区"⇒ 白拖一屏再拖回来；现在照给坐标 + `on` 标记，由 Kotlin 侧决定。★cs84（2026-11-09）：`dbgGuildCards` 转正为 **`labGuildCards`** —— 公会选择页卡列表字段直取（ViewManager→ViewLabyrinthGuildSetting+0xD0→scroll+0x20→wrap+0x30→mChildren+0x58），真机实测 **9ms**（原 findList 500~916ms），并带每卡 guildNameLabel 文本，可按名字选公会而不是"第 N 张"。★cs83（2026-11-09）【调试用·测试完请删除】：`dbgGuildCards` 修正 —— 上一版 `klassNameOf(GameObject)` 恒为 "GameObject"，改成读**节点名**；卡组件先 `_compSelf` 再 `_compInChildren`；新增 `cardKlassFound` 便于判断是不是类名找错了。★cs82（2026-11-09）【调试用·测试完请删除】：新增 `dbgGuildCards` —— 公会选择页（263）卡列表结构探针：ViewManager→ViewLabyrinthGuildSetting(+0xD0 controller→+0x20 scroll→+0x30 wrap→+0x58 mChildren)，每卡读 guildNameLabel(+0x40)/departureButton(+0x50)/clearedDifficultyObject(+0x20)，外加 LabyrinthTempData(+0xF0) 的 GuildId/Difficulty/SelectDifficulty。为了把 `findList("DepartureButton")`（~800ms 全树遍历）换成字段直取。★cs81（2026-11-09）：三选一探针改为**并进 probeState**（probe 按 150ms 节奏跑、每次读取顺带带回 proc/tween/selNum，不再同步阻塞采样）；三选一探针 RPC 由 `debugSelTrace` 转正为 `labSelState`（含 started/factor/closing）。★cs80（2026-11-09）：`labDlgClosing` 取组件改为 **DialogCommonAbstract 优先、DialogBase 兜底** —— `DialogLabyrinthSelection`（三选一页）是 DialogBase 直接子类，原先只按 DialogCommonAbstract 找会整个漏掉，读不到它的退出 tween/isProcess。配套 `debugSelTrace` 补 proc/tw。★cs79（2026-11-09）【已于 cs81 转正为 labSelState】：新增三选一页采样 `PartsLabyrinthSelectionItemView.selectionNum@0x38`、卡片列表长度、游戏显示的剩余数文本(+0x138)、剩余数 UI 是否显示(+0x130)、每卡 unitChoiceIndex(+0x98)，用来确定 selectionNum 是"已选数量"还是"选中下标"及其响应速度。★cs78（2026-11-09）：`labDlgClosing` 失败时标 `path=err`（调用方据此区分"读失败"与"窗口没了"，读失败绝不当成"已离开"）；`tapAndCheck` 阶段 1 改为**单次快照探针** `probeState`（top 与判据同源，少一次 RPC，也避免两次读之间的状态错位）。★cs77（2026-11-09）：新增 `labDlgClosing` —— 通用弹窗「关闭已启动」轻读（退出 tween 的 mStarted/factor，零 hook、3~6ms），替代"等窗口消失"当"这一下点生效了"；实测整页到 +800ms 才消失、退出 tween +200~300ms 就启动。★cs74（2026-11-09）：新增 `labDlgBtn` —— 通用弹窗按钮按 `DialogCommonAbstract +0x118` **字段直取**（零遍历，30ms 级），替代 `dialog()` 的 DialogArea 子树遍历（冷 0.5~0.6s / 大页 3~3.9s）；门票三选一两连弹改用它现取坐标。★cs73（2026-11-08）：`labStatusLite` / `labSnapshot` 补 `guildId`（`LabyrinthTempData+0x1C`）—— 局内刷"已在迷宫里要不要沿用"要核对公会，否则手动开着 A 公会的局、配置是 B 公会时会直接沿用、跑完当成 B 公会的成绩。cs72（2026-11-08）：**"最上层"只剩一个实现 + 根没了不再扫全树** —— ①`_topDialogTr`（`findList(...,"top")` 的根）改为复用 `_topDialogGo`，不再自己写一遍判据（原来有 3 份实现，正是 EX 三连页多点/点错的根源）；②`_rootWalkNodes` 的遍历缓存**加校验"根是不是同一个"**（原来只看 key ⇒ `"top"` 这个根会变，1.5s 内会把上一个对话框的子树当成当前的返回）；③新增 `_walkForRoot`：**显式给了根却取不到（如当前没有对话框）⇒ 返回空，不再退化成全树**（`findList(…,"top")` 实测 2633ms → 3ms；而且全树会捞到别处的同名节点）。cs71：**读取全面"按需"** —— ①新增 `labExBtn(key)`：EX 三连页只读**要点的那个按钮** + 当前签名（不再读整包：整包会把 setting 的 4 行文字/复选框、sort 的 11 个 toggle 文字都过一遍，纯浪费）；②新增 `labExtra()`：非分派字段（eventId/questId/eventResultId/effectNum/curChoice/remainChoice + LTD choices）拆成独立读，handler 要时才调；③`labStatusLite` 补 `next`（移动分支用，一次内存读）。cs70：**EX 整包读的按钮改按字段取**（DialogFundationObject：twoLeft 0x48 / twoRight 0x58 / threeLeft 0x70 / threeCenter 0x80 / threeRight 0x98，经对话框组件 +0x118 foundationObject），**不再遍历整棵子树**（①页遍历要 350ms+）。cs69：labExEquip(full, only) 只投影要点的那个；cs68：**"当前最上层"统一成一个实现**（_topDialogGo）—— ①_exeqFind 只查**最上层那一层**、**绝不往回退**（回退会永远读到下面那层仍 active 的①页 ⇒ 签名不变 ⇒ 误判"没生效"⇒多点⇒点错按钮）；②签名里带**最上层容器名**（"页面切了"能立刻看见）。cs67：去掉 agent 侧坐标"稳定化"（Thread.sleep 堵死单通道）；cs64：_findExTopPart 组件查找缓存；cs63：labExEquipSig 轻量签名读
+const JS_BUILD = "cs153";   // ★cs153（2026-12-04）：删掉 cs152 加在 `labGuildScrollTo` 上的诊断读数（`x0/x1/cnt/svCls`）—— 探针用完即删，只留返回值本身。★cs151（2026-12-04）：**probe 模式的 `ok` 改成"按钮在且有可执行 onClick"** —— 原来 probe 恒回 ok=false，调用方（`InGameReroll.tapStartConfirm`）拿 ok 判"按钮还能不能点"，于是 `enabled=true` 也被判成"已受理、不补投"，最后误判"卡在加载中"杀进程（实机 START_PROBE ok=false enabled=true）。★cs150（2026-12-04）：**子树缓存加内容签名 + 没命中丢缓存重走一遍** —— `_rootWalkNodes` 原来只校验根指针，而 `DialogArea` 的 Transform 整页不变 ⇒ 新弹的确认框在 TTL(1500ms) 内读不到节点：实测验 `pressNode("^TwoButtonRight$", root="dialog")` 要 **4 次尝试/1536ms**（`waitDlgBtnSet` 走字段读早就看见了）⇒ "点完撤退确认前卡 1.5s"的真凶。现在 `dialog` 这层用"最上层对话框 GameObject 指针"当签名，换框即失效；`_findNodeP` 再补一遍"没命中就丢缓存重走"。★cs149（2026-12-04）：新增 `_btnGate`（同源闸门：读 CustomUIButton 的 `isEnabled`/`isCollider`，真点击走的就是这一层，直调原先整个绕过）——`_pressCompNow` 恒回传 enabled/collider，**只有调用方 gate=true 才拒投**（`blocked=true` + err「按钮当前不可用（isEnabled=false）」）；本期只开刷开局（pressStepWait/pressStartBtn），MazeLoop/Navigator 未开；`_btnCompPressNow`（事件页）/`_pathBtnNow`（固定路径）只回传不拦。★cs148（2026-12-03）：新增 `labGuildPress(name)` —— 公会卡「选择」按钮按**对象字段**直调（`PartsLabyrinthGuildSettingPlate+0x50` 的 CustomUIButton → onClick→EventDelegate.Execute），与卡片可见性/滚动位置无关，替代坐标点卡（用户："改直调后直接 expect 确认框"）。★cs147（2026-12-03）：新增 `labGuildScrollTo` —— 公会选择页（263）滚动条定位（`ViewLabyrinthGuildSetting+0xD0` 控制器的 `SetScrollBarValue(v)`，v∈[0,1]），替代真实 swipe 找公会卡（用户："拖到显示对应公会可以设滚动条"）；未实机验证。★cs146（2026-12-02）：新增 `labMapRetireBtn` —— 地图 HUD「撤退」**轻读取**直调（ViewLabyrinthMap → GetComponentInChildren(PartsLabyrinthMapInformation) → onClickRetireButton，零遍历）；原先按名字直调走整树遍历（600+ 节点 ≈2.2s/次，实测撤退链 2270/2277/2288ms）。★cs145（2026-11-29）：`footer` 根**彻底去掉缓存** —— 新增 `_footerCandidates()`，每次调用现算 `UI Root` 下的 `PartsFooter*` 候选（2 次 get_parent + 十几次 GetChild，十几 ms），`_findNodeP` **逐个候选扫**、命中即停。缓存版本会指到别的视图的 PartsFooter（名字对、里面没按钮）⇒ `冒险` 四根全 0、退化整树 821ms + 坐标点。★cs144（2026-11-29）：`_findNodeP` 在 `footer` 根"没命中"时**丢弃缓存重解析一次** —— 实测 HOME 上四根全 0 的根因是 `g_footerTr` 指向另一个视图的 PartsFooter（子树非空但没有目标按钮，cs139 的"子树非空"校验挡不住）。★cs143（2026-11-29）：`footer` 定位加**诊断日志**（`[footer] 拿不到 PartsFooter {…}` 打出 vm/view/父名/UI Root/子节点清单），定位 HOME 上为什么四根全 0。★cs142（2026-11-29）：`footer` 根改**结构定位** —— 原来靠一次 `_walkNodes()` 全树按名字找 `PartsFooter`，树没建好/遍历失败就返回 null ⇒ HOME 上 `pressByName` 四根全 0、退回 `findList 821ms` + 坐标点。现在优先走 `当前View.get_parent`(=ViewsArea) → `get_parent`(=UI Root) → 子节点里找 `PartsFooter`（4~6 次调用），全树只作最后兜底。★cs141（2026-11-28）：新增 `pressEnsure` —— 直调派发钩子**提前预热**（实测第一次 pressNode 因钩子未装而失败，调用方退化到全树查找+坐标点）。★cs140（2026-11-28）：新增 `pressStartBtn` —— 259「出发」按钮的 GameObject（labyrinth_thumb_start）上没有按钮组件，真按钮在 `ViewLabyrinthTop.challengeButton(+0xE8).Button(+0x10)`（CustomUIButton）⇒ 按字段直调，不再靠坐标点（实测坐标点在原生页盖住时全打空）。同时把 `_pressNow` 的触发段抽成 `_pressCompNow` 复用。★cs139（2026-11-28）：`_subtreeRoot("footer")` 的缓存加"还活着吗"校验 —— 回标题再登录后 `g_footerTr` 可能仍指着上一局的旧 PartsFooter（子树无活跃节点）⇒ `findNode/pressNode(footer)` 全 0、`冒险` 退化成整树查找+坐标点（实测 64 次里只有 3 次直调成功）。现在命中缓存前先走一遍子树，空就丢弃重找。★cs138（2026-11-24）：购买确认框加 4 条结构路径(ShopBuyInfo|ItemName/Top/CoinBefore/CoinAfter) + labLabelAt RPC 只读文本，供点确认前做"清单 vs 框内展示"一致性校验。★cs137（2026-11-22）：labExCheckSet 探测定案——set_value(v) 后必须再触发按钮 onClick(onChangeToggleValue) 才真正生效（之前只 set_value⇒显示勾了但游戏没替换装备/没记住）。★cs136：labExCheckSet 回退 set_value（Set 触发 onChange 出问题）；换区加速回退 inAnimation 上升沿触发（区尾节点触发实测没生效）。★cs135：①labExCheckSet 改 UIToggle.Set(bool) 触发 onChange（set_value 不走事件⇒游戏不记住勾选）；②换区加速挪到主循环所有 continue 之前（区尾 BOSS 节点不经过 handleMove）。★cs134：删临时 labVictoryProbe；换区加速的 set_speed 方法指针按 class 缓存、去掉 get_speed 读回。★cs133：labVictoryProbe 写 motionSpeed 改用开头已验证有效的 mo（cs131 重取拿到未建好的新 PlayData）。★cs132：labMapTransitionSpeed 加指针缓存（应对转场组件动态创建、旧区结束提前播）。★cs131：labVictoryProbe 实验写 FlMotion._motionSpeed@0xFC 并读回验证。★cs130：labMapTransitionSpeed 扩成换区三段（trans/area/result）一起设速。★cs129：①labMapTransitionSpeed 改直读 AnimatorFunction+0x20 字段（原 get_animator 大小写错 ⇒ no-animator）；②labVictoryProbe 改探 DialogFlatoutPlayer（Flatout 引擎，原找 VictoryAnimation 错类）。★cs128（0.7.12 首局实测复盘）：①lab 屏判定改**真同源**（直接复用 labResultSnapshot().which——cs127 硬编码 +0x248/+0x250 读错套偏移，②屏仍被判成「下一步」白投）；②battleResultPathBtn 头部对 DialogLabyrinthResult 壳优先快查（此前 a~g 全 miss ~3.5s，把 app 侧 4s 直调窗口耗光 ⇒ 直调投不出去）。★cs126：isExecChoiceAnimation 闸门首版 + 跳过 spineDrama 闸门（22:44 实测早点选卡 → EVENT_EFFECT 卡死 60s+）。★cs125（2026-11-22）：新增 labSpeedup —— LabyrinthDefineData 单例演出时长压到 0.05s（②屏滚分/三块逐个/关闭按钮等待/宝箱落下），替代"结算后点屏幕中央"的盲点加速。★cs121（2026-11-20）：`labMapBusy` 补充诊断信号 —— `PartsLabyrinthMapTransition+0x28 inAnimation`（**换区过渡动画真实播放标志**）+ partsMap/phase/anim 的 active + isMapViewMode/isMoveEventNotFired/isForcePlayPanelClear。★cs120（2026-11-20）：`labCharaPagePress` 支持**uid 数组** —— 同一个游戏线程任务里连续点完（仿编组页"一次全点"），3 个角色从 ~845ms 降到 ~200ms。★cs119（2026-11-20）：新增 `labMapBusy` —— 读 `ViewLabyrinthMap` 的协程句柄 +0x100 unitMoveIE / +0x108 areaChangeMapSlideIE（**换区动画**）/ +0x110 mapModeFinish，动画期间不点节点/不重复点确认。★cs118（2026-11-20）：新增 `labShopScrollTo(v)` —— `DialogLabyrinthShop+0x100 controller.SetScrollBarValue(v)`，4 层 3×3 商店用 1.0 滚到底再直调第 3 行（替代真实 swipe）。★cs117（2026-11-20）：开局选角色页直调 `labCharaPagePress(kind,uid)` —— 卡片走 `onClickUnitIconCallback(IUnitIcon)`、「去邀请」走 `onClickDecideButton()`，按 uid 在滑窗内定位、不投坐标。★cs116（2026-11-20）：新增 `labMoveReady` —— 按 `PartsLabyrinthPanel+0x90 panelState==4` 判"地图上至少有一个可前往节点"（真·回到地图，解决事件结算空窗期误判）。★cs115（2026-11-20）：`_evFindLive(needList)` —— 跳过按钮不再要求"卡片列表非空"（演出页列表可能为空，原来会掉回文本搜索+tap）。★cs114（2026-11-20）：事件页直调 —— `labEventPress(i)` 按卡片 selectButton(+0x80) 指针触发 onClick、`labEventSkip()` 按 dramaSkipButton(+0x160) 字段直取，屏外一律拒（不再文本搜索/坐标 tap）。★cs113（2026-11-20）：回退 cs112——实测屏外(decideY=819)直调虽能触发却把卡片卡在动画里⇒补点⇒205，恢复"不在屏内就拒"+Kotlin 层 !onScreen 等落位闸门双保险。★cs112（2026-11-20，已回退）：去掉"不在屏内就拒"。★cs111（2026-11-20）：补 4 层 3×3 商店第 3 行 `ShopBuy|Buy2_0/1/2` 直调路径（不上滑直调 r2c1/r2c2）。★cs110（2026-11-19）：**并入 feat/direct-trigger**（直调 pressNode / pathTrace / 编组直调 / 商店直调）+ 保留 master 的 failnext 与"每候选都带路径"。★cs109（2026-11-19）：补 BOSS 胜利页样本 + 与普通战的差异注释（普通战 NextButton 直调假成功、必须 tap；BOSS 两页直调真有效）。★cs108（2026-11-19）：补 BOSS 失败页样本注释（`DialogLabyrinthExResult` + 「重新挑战」+ onExit 直调成功）。★cs107（2026-11-19）：编组页**滚动预热** `labPartyScrollPrime`（进页面后 SetScrollBarValue 0.5→0.9，把虚拟池格子累积创建出来，之后 add 任意角色不用再滚）。★cs106（2026-11-18）：**撤人改从队伍区（`plate+0xC8`）取 UnitIcon** —— 不依赖虚拟角色池是否滚到目标，5 人常驻可见；`_partyWarm` 按 kind 分别扫队伍区/池子。★cs105（2026-11-18）：编组页批量直调**去掉每件固定开销** —— `partyUnitIdOfIcon` 类名按类指针缓存、`_partyPressIcon` 复用批次 abs（不再每件 `_partyAbs` 重扫子树）、预热凑齐目标即停、`wasChecked` 改为 `opts.checked` 才回读；日志加 `msAbs/msWarm/msPick/msPress`。★cs104（2026-11-18）：编组页加/减角色改**串行链 + 帧级间隔（`job.notBefore`）+ 预热 + 批次内 abs/uid 复用**（`labPartyPress`，5 人 200~300ms、无重复）；`pressNodePoll` 尊重队列自标的 `pending`；`_findMethodNP` 记忆化。★cs103（2026-11-18）：**特别装备三连页直调** —— `labExPress(key)` 按页内语义定位后压 `CustomUIButton.onClick`/无参 `OnClick()`（③页排序项是 `PartsUnitSortTypeToggle`，走后者）；`labExBtn` 的按钮对象新增 `btnPtr`（组件指针）；新增 `labPartyBtn(decide|cancel|exequip)`。★cs102（2026-11-18）：编组页**加/减角色直调**（`labPartySlots` 轻读 + `labPartyPress`）—— 加 → `PartsPartyEditScrollController.onClickUnitIcon(UnitIcon)`，减 → `PartsPartyEditPlate.onClickUnitIcon(UnitIcon)`；全程按 unitId 定位、参数必须是 UnitIcon、定位在游戏线程内做；已选状态读 `CheckIcon(+0x88).active`。★cs101（2026-11-16）：地图节点改为**按 BlockId 直调**（`pressPanelStart`/`panelLocate`，复用 `_moveLocate` 定位，UIButton.onClick 优先、`onPanelButtonClick` 兜底）。★cs100（2026-11-15 · feat/direct-trigger）：新增 `pressNodeStart/pressNodePoll/pressState` —— **直调按钮**（常驻派发钩子挂 UICamera.Update + onClick→EventDelegate.Execute，两段式 RPC，替代 root 点击的第一步，尚未接入 MazeLoop）。★cs99（2026-11-12）：`labStartBtn` 取 Transform 改走 `Component.m_GameObject(+0x10)` → `GameObject.get_transform`（直接 `Component.get_transform` 实测 no-tr），并回传 btnCls/goCls/trCls 诊断。★cs98（2026-11-12）：新增 `labStartBtn` —— 259「出发」按钮字段直取（`ViewLabyrinthTop.challengeButton +0xE8` → 坐标，零遍历、零学习）。★cs97（2026-11-12）：新增 `_subtreeRoot("footer")` —— 底部导航层 `UI Root/ViewsArea/PartsFooter(Clone)`（HOME 的 `ButtonQuest` 父链实测），导航不再走整树兜底。★cs96（2026-11-12）：`findListPath` 支持**无根**（从 DialogArea 一路 get_parent 到 UI 顶）—— 用来定位"不在 view/layer/dialog/top 里"的按钮（HOME 的 `ButtonQuest` 各根全 0）。★cs95（2026-11-11）：`initIl2Cpp` 以 **domain 可用**（`il2cpp_domain_get()` 非空）作为就绪判据 —— 映射≠初始化完成；配合注入侧去掉固定 6s 静置，改由 agent 轮询就绪（Kotlin 最多等 30s）。★cs94（2026-11-11）：商店 slots **收全部** PurchaseButton（不再只收 onscreen）——屏外/半露按钮被丢会令槽位序号错位，`vis` 改按面板裁剪区判定。★cs93（2026-11-11）：`_topDialogGo(preferOverlay)` —— 商店链优先取叠加在 `DialogLabyrinthShop` 之上的确认框（商店节点索引反而更大，会把「购买完毕/角色加入」盖掉）。★cs92（2026-11-11）：新增 `labShopItems` —— 只读货架 lineup 字段（rewardId/price/isSold/availability，3~5ms），给「买完链内确认已售」用。★cs91（2026-11-11）：新增 `labDlgKids` —— 只读 DialogArea 全部直接子节点名+active，排查「角色加入」框为何不被 `_topDialogGo` 识别。★cs90（2026-11-11）：labShop 增 `resetCount` —— 读 LabyrinthTempData.ShopResetCount(+0x128)，判断本店**已刷几次**（get_resettableNum 刷新后不减，更像"上限"）。★cs89（2026-11-10）：新增 `labDlgBox` —— 弹窗箱体轻读（指针 + 关闭/出现 tween + 7 个按钮槽位，~5~8ms），给商店「新框出现 → 点确认 → 开始消失 → 下一个框」动画链用。★cs88（2026-11-10）：商店读取**不再用跨轮实例缓存** —— 每拍从当前最上层对话框现取 `_compSelf/_compInChildren`（刷新后不再读到刷新前的货架）；顶层是商店但 lineup 未填 ⇒ 直接回未就绪、不回退旧实例。★cs87（2026-11-10）：新增 `labDlgPair` —— 通用确认框**出现**轻读（`_topDialogGo` 的 GameObject 指针 + TwoButtonLeft/Right，2~4ms），给"点地图节点 → 是否前往"两步确认用。★cs86（2026-11-09）：`labGuildCards` 增加 `W`/`H`（屏幕宽高）—— 上层据此过滤**右越界**的卡（实测拉比林斯 x=2447 > 1920 被当成可见 ⇒ 点出去白等 1.8s）。★cs85（2026-11-09）：`labGuildCards` 不再用 `_ndXY.onscreen` 丢坐标 —— 半露卡（最左那张）的 departureButton 会投影到 x<0，之前被当成"不在可见区"⇒ 白拖一屏再拖回来；现在照给坐标 + `on` 标记，由 Kotlin 侧决定。★cs84（2026-11-09）：`dbgGuildCards` 转正为 **`labGuildCards`** —— 公会选择页卡列表字段直取（ViewManager→ViewLabyrinthGuildSetting+0xD0→scroll+0x20→wrap+0x30→mChildren+0x58），真机实测 **9ms**（原 findList 500~916ms），并带每卡 guildNameLabel 文本，可按名字选公会而不是"第 N 张"。★cs83（2026-11-09）【调试用·测试完请删除】：`dbgGuildCards` 修正 —— 上一版 `klassNameOf(GameObject)` 恒为 "GameObject"，改成读**节点名**；卡组件先 `_compSelf` 再 `_compInChildren`；新增 `cardKlassFound` 便于判断是不是类名找错了。★cs82（2026-11-09）【调试用·测试完请删除】：新增 `dbgGuildCards` —— 公会选择页（263）卡列表结构探针：ViewManager→ViewLabyrinthGuildSetting(+0xD0 controller→+0x20 scroll→+0x30 wrap→+0x58 mChildren)，每卡读 guildNameLabel(+0x40)/departureButton(+0x50)/clearedDifficultyObject(+0x20)，外加 LabyrinthTempData(+0xF0) 的 GuildId/Difficulty/SelectDifficulty。为了把 `findList("DepartureButton")`（~800ms 全树遍历）换成字段直取。★cs81（2026-11-09）：三选一探针改为**并进 probeState**（probe 按 150ms 节奏跑、每次读取顺带带回 proc/tween/selNum，不再同步阻塞采样）；三选一探针 RPC 由 `debugSelTrace` 转正为 `labSelState`（含 started/factor/closing）。★cs80（2026-11-09）：`labDlgClosing` 取组件改为 **DialogCommonAbstract 优先、DialogBase 兜底** —— `DialogLabyrinthSelection`（三选一页）是 DialogBase 直接子类，原先只按 DialogCommonAbstract 找会整个漏掉，读不到它的退出 tween/isProcess。配套 `debugSelTrace` 补 proc/tw。★cs79（2026-11-09）【已于 cs81 转正为 labSelState】：新增三选一页采样 `PartsLabyrinthSelectionItemView.selectionNum@0x38`、卡片列表长度、游戏显示的剩余数文本(+0x138)、剩余数 UI 是否显示(+0x130)、每卡 unitChoiceIndex(+0x98)，用来确定 selectionNum 是"已选数量"还是"选中下标"及其响应速度。★cs78（2026-11-09）：`labDlgClosing` 失败时标 `path=err`（调用方据此区分"读失败"与"窗口没了"，读失败绝不当成"已离开"）；`tapAndCheck` 阶段 1 改为**单次快照探针** `probeState`（top 与判据同源，少一次 RPC，也避免两次读之间的状态错位）。★cs77（2026-11-09）：新增 `labDlgClosing` —— 通用弹窗「关闭已启动」轻读（退出 tween 的 mStarted/factor，零 hook、3~6ms），替代"等窗口消失"当"这一下点生效了"；实测整页到 +800ms 才消失、退出 tween +200~300ms 就启动。★cs74（2026-11-09）：新增 `labDlgBtn` —— 通用弹窗按钮按 `DialogCommonAbstract +0x118` **字段直取**（零遍历，30ms 级），替代 `dialog()` 的 DialogArea 子树遍历（冷 0.5~0.6s / 大页 3~3.9s）；门票三选一两连弹改用它现取坐标。★cs73（2026-11-08）：`labStatusLite` / `labSnapshot` 补 `guildId`（`LabyrinthTempData+0x1C`）—— 局内刷"已在迷宫里要不要沿用"要核对公会，否则手动开着 A 公会的局、配置是 B 公会时会直接沿用、跑完当成 B 公会的成绩。cs72（2026-11-08）：**"最上层"只剩一个实现 + 根没了不再扫全树** —— ①`_topDialogTr`（`findList(...,"top")` 的根）改为复用 `_topDialogGo`，不再自己写一遍判据（原来有 3 份实现，正是 EX 三连页多点/点错的根源）；②`_rootWalkNodes` 的遍历缓存**加校验"根是不是同一个"**（原来只看 key ⇒ `"top"` 这个根会变，1.5s 内会把上一个对话框的子树当成当前的返回）；③新增 `_walkForRoot`：**显式给了根却取不到（如当前没有对话框）⇒ 返回空，不再退化成全树**（`findList(…,"top")` 实测 2633ms → 3ms；而且全树会捞到别处的同名节点）。cs71：**读取全面"按需"** —— ①新增 `labExBtn(key)`：EX 三连页只读**要点的那个按钮** + 当前签名（不再读整包：整包会把 setting 的 4 行文字/复选框、sort 的 11 个 toggle 文字都过一遍，纯浪费）；②新增 `labExtra()`：非分派字段（eventId/questId/eventResultId/effectNum/curChoice/remainChoice + LTD choices）拆成独立读，handler 要时才调；③`labStatusLite` 补 `next`（移动分支用，一次内存读）。cs70：**EX 整包读的按钮改按字段取**（DialogFundationObject：twoLeft 0x48 / twoRight 0x58 / threeLeft 0x70 / threeCenter 0x80 / threeRight 0x98，经对话框组件 +0x118 foundationObject），**不再遍历整棵子树**（①页遍历要 350ms+）。cs69：labExEquip(full, only) 只投影要点的那个；cs68：**"当前最上层"统一成一个实现**（_topDialogGo）—— ①_exeqFind 只查**最上层那一层**、**绝不往回退**（回退会永远读到下面那层仍 active 的①页 ⇒ 签名不变 ⇒ 误判"没生效"⇒多点⇒点错按钮）；②签名里带**最上层容器名**（"页面切了"能立刻看见）。cs67：去掉 agent 侧坐标"稳定化"（Thread.sleep 堵死单通道）；cs64：_findExTopPart 组件查找缓存；cs63：labExEquipSig 轻量签名读
 // ★cs62（2026-10-22）：新增 battleSettingsStart/Poll（战斗设定只读；getter 是 IFix 模板 ⇒ 投递游戏线程执行）
 // ★JS 侧详细日志开关（2026-10-11 加）：默认关。
 //   关掉的是"每次调用都会打、但正常情况没信息量"的那几条（如 findMap 的"跳过堆扫描"、
@@ -8884,9 +8968,9 @@ function _topDialogTr() {
 //   ⇒ 一次 **2633ms**（`findList(…,"top")` 实测），而且会把**别处**的同名节点一起捞出来。
 //   而所有调用方本来就是"按根列表逐个试"（`top` → `dialog` → `layer`）⇒ 返回空最合适：
 //   立刻试下一个根（`dialog` 7ms），或下一轮再看。全树只在**调用方没给根**时才用。
-function _walkForRoot(rootName, root) {
+function _walkForRoot(rootName, root, force) {
   if (rootName && !root) return null;          // 显式要根、根却没了 ⇒ 空（不退化）
-  return root ? _rootWalkNodes(root, rootName) : _walkNodes();
+  return root ? _rootWalkNodes(root, rootName, force) : _walkNodes();
 }
 
 /**
@@ -8973,18 +9057,38 @@ const g_rootWalk = {};
 //   **遍历本身**（`_rawWalk` 每节点 ≈5 次调用，几百节点一次就是 1~3s，而一次探测要 3 根 × 2 名单 = 6 遍）。
 //   同一轮里的多次查询共用一次遍历 ⇒ 6 遍降到 3 遍）
 const ROOT_WALK_TTL_MS = 1500;
-function _rootWalkNodes(rootTr, key) {
+function _rootWalkNodes(rootTr, key, force) {
   const now = Date.now();
-  const c = g_rootWalk[key];
+  const c = force ? null : g_rootWalk[key];
   // ★★2026-11-08：缓存必须**校验根是不是同一个**。原来只看 key ⇒ `"top"` 这个根会变
   //   （最上层对话框换了），1.5s 内会把**上一个对话框的子树**当成当前的返回 ⇒ 读到别的页的按钮。
   //   （NativePointer 是对象、每次都是新引用 ⇒ 只能比 String()。）
+  //
+  // ★★2026-12-04（用户抓到的 1.5s 卡顿）：光比根指针**不够** —— 整个迷宫页里 `DialogArea` 的
+  //   Transform 是同一个，`rootStr` 永远不变，于是**新弹出来的确认框在 TTL(1500ms) 内根本读不到**。
+  //   实测 `pressNode("^TwoButtonRight$", root="dialog")`：4 次尝试 / 1536ms 才成功，
+  //   而同时 `waitDlgBtnSet`（走字段读、不走这层缓存）早就看见按钮了 ⇒ 那 1.5s 就是在等缓存过期。
+  //   ⇒ 缓存再加一条"内容签名"：`dialog` 这层用**最上层对话框的 GameObject 指针**（换框就变）。
   const rootStr = String(rootTr);
-  if (c && c.rootStr === rootStr && (now - c.at) < ROOT_WALK_TTL_MS) return c.list;
+  const sig = _rootWalkSig(rootTr, key);
+  if (c && c.rootStr === rootStr && (now - c.at) < ROOT_WALK_TTL_MS &&
+      (sig === null || c.sig === sig)) return c.list;
   const out = [];
   try { _rawWalk(function (nd) { out.push(nd); }, false, rootTr); } catch (e) {}
-  g_rootWalk[key] = { at: Date.now(), rootStr: rootStr, list: out };
+  g_rootWalk[key] = { at: Date.now(), rootStr: rootStr, sig: sig, list: out };
   return out;
+}
+
+/**
+ * ★2026-12-04：子树缓存的"内容签名"。只有 `dialog` 这层需要 —— 它与根指针无关、
+ *   但会不断叠新框（撤退确认、奖励确认…）。返回 null 表示"这层不用校验"。
+ */
+function _rootWalkSig(rootTr, key) {
+  try {
+    if (key !== "dialog") return null;
+    const t = _topDialogGo();
+    return (t && t.go) ? String(t.go) : "none";
+  } catch (e) { return null; }
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -9204,14 +9308,19 @@ function _findNodeP(re, rootName, xy) {
     }
     if (!hits.length) console.log("[footer] miss re=" + re + " cands=" + cands.length + " nodes=" + total);
   } else {
-    const root = rootName ? _subtreeRoot(rootName) : null;
-    const list = _walkForRoot(rootName, root);
-    if (!list) return { err: "根「" + rootName + "」不存在（换页中？）" };
-    for (let i = 0; i < list.length; i++) {
-      const nd = list[i];
-      if (nd.active !== true) continue;
-      if (!re.test(nd.name || "")) continue;
-      hits.push(nd);
+    // ★2026-12-04：两遍 —— 第一遍走缓存；**没命中就丢缓存重走一遍**（新弹出的框/刚激活的按钮
+    //   可能还不在缓存里，见 _rootWalkNodes 的注释）。只在"没命中"时才多花这一遍（几十 ms）。
+    for (let pass = 0; pass < 2; pass++) {
+      const root = rootName ? _subtreeRoot(rootName) : null;
+      const list = _walkForRoot(rootName, root, pass > 0);
+      if (!list) return { err: "根「" + rootName + "」不存在（换页中？）" };
+      for (let i = 0; i < list.length; i++) {
+        const nd = list[i];
+        if (nd.active !== true) continue;
+        if (!re.test(nd.name || "")) continue;
+        hits.push(nd);
+      }
+      if (hits.length) break;
     }
   }
   if (!hits.length) return { err: "没找到匹配节点" };
@@ -9306,7 +9415,7 @@ function _pressNow(re, rootName, opt) {
     if (uk && !uk.isNull()) { comp = _compSelfTry(go, uk); if (ptrOk(comp)) out.btnCls = "UIButton"; }
   }
   if (!ptrOk(comp)) { out.err = "节点上没有 CustomUIButton / UIButton 组件（不是标准按钮）"; return out; }
-  return _pressCompNow(comp, probe, out);
+  return _pressCompNow(comp, probe, out, !!(opt && opt.gate));
 }
 
 /**
@@ -9316,17 +9425,57 @@ function _pressNow(re, rootName, opt) {
  * ⇒ 按名字直调必然报"不是标准按钮"）。
  * @param out 复用调用方已填好的字段（node/x/y/matches…），这里只补 via/ok/err/ex
  */
-function _pressCompNow(comp, probe, out) {
+/**
+ * ★★2026-12-04：**同源闸门** —— 读「游戏自己会不会受理这一下」。
+ *
+ * 真点击走 UICamera → BoxCollider + `UIButton.isEnabled` 才派发；直调 `EventDelegate.Execute`
+ * 把这一层整个跳过 ⇒ 游戏正处于"处理中/过渡中"（按钮被 disable）时，直调照样打进去：
+ *   · 被吞（Execute 返回 0x0、页面不动）→ 白投一次；
+ *   · 更糟：事件页选卡那样，客户端状态机被打断（2026-11-22 EVENT_EFFECT 死锁）。
+ * 所以"现在能不能点"的**唯一同源判据**是这颗按钮自己的开关，不是 view/tween/坐标这些代理量。
+ *
+ * `enabled`/`collider` 恒回传（旧调用方不受影响，只多两个诊断字段）；
+ * 只有调用方显式 `gate=true` 才据此拒投。
+ */
+function _btnGate(comp) {
+  const g = { enabled: null, collider: null, ok: true, why: null };
+  try {
+    const en = _inv(comp, "get_isEnabled");
+    if (en && !en.isNull()) g.enabled = (en.add(0x10).readU8() !== 0);
+  } catch (e) {}
+  try {
+    const cl = _inv(comp, "get_isCollider");
+    if (cl && !cl.isNull()) g.collider = (cl.add(0x10).readU8() !== 0);
+  } catch (e) {}
+  if (g.enabled === false) { g.ok = false; g.why = "isEnabled=false"; }
+  return g;
+}
+
+function _pressCompNow(comp, probe, out, gate) {
   out = out || { ok: false, probe: !!probe, via: null, node: null, btnCls: null,
                  onClickOff: null, onClick: null, err: null, ex: null,
                  x: null, y: null, dist: null, matches: null };
+  const g = _btnGate(comp);
+  out.enabled = g.enabled; out.collider = g.collider;
+  if (gate && g.ok !== true) {
+    out.blocked = true; out.err = "按钮当前不可用（" + g.why + "）"; return out;
+  }
   // ── ① onClick → EventDelegate.Execute ──
   const fl = _onClickOf(comp);
   if (fl.err) { out.err = fl.err; }
   else {
     out.onClickOff = fl.off;
     out.onClick = _delegateDump(fl.list, 3);
-    if (probe) return out;
+    if (probe) {
+      // ★★2026-12-04：**probe 模式的 `ok` 语义 = 「这颗按钮还在、而且有可执行的 onClick」**
+      //   （不是"真投了没抛异常"—— probe 本来就不投，恒 false 会让调用方把"按钮还在且可点"
+      //   判成"已受理、不用重投"）。
+      //   2026-12-04 00:47 实机：`START_PROBE … ok=false blocked=false enabled=true`
+      //   ⇒ `stillClickable` 恒 false ⇒ 上一发明明没受理也不补投，最后还误判"卡在加载中"杀进程。
+      out.ok = !!(out.onClick && out.onClick.count > 0);
+      if (!out.ok) out.err = (out.err ? out.err + "；" : "") + "onClick 为空（probe：按钮在但没有事件）";
+      return out;
+    }
     if (out.onClick && out.onClick.count > 0) {
       const ed = findClass("EventDelegate");
       // Execute 有多个重载 ⇒ 必须取「1 个参数」那个（参数个数查不到时才退回按名字拿）
@@ -9897,7 +10046,7 @@ rpc.exports = {
         const out = { ok: false, probe: probe, via: null, node: "challengeButton",
                       btnCls: "CustomUIButton", onClickOff: null, onClick: null,
                       err: null, ex: null, x: null, y: null, matches: 1 };
-        r = _pressCompNow(comp, probe, out);
+        r = _pressCompNow(comp, probe, out, !!(opt && opt.gate));
       } catch (e) { r = { ok: false, probe: probe, err: String(e) }; }
       r.id = id; r.at = Date.now();
       g_pressRes = r;
@@ -10770,6 +10919,12 @@ rpc.exports = {
     try { return labGuildCardsSnapshot(); }
     catch (e) { return { ok: false, cards: [], ms: 0, err: String(e) }; }
   }),
+  // ★cs148：公会卡「选择」按钮**按公会名直调**（两段式，结果见 pressNodePoll）——
+  //   对象字段 `PartsLabyrinthGuildSettingPlate+0x50` 的 `CustomUIButton`，与卡片是否可见无关。
+  labGuildPress: _rpcSafe(function (name) {
+    try { return labGuildPress(name || ""); }
+    catch (e) { return { ok: false, queued: false, err: String(e) }; }
+  }),
   // ★战斗结算页"对象字段"抓取（2026-10-16）：为"从字段读按钮、彻底不扫树"备料，见 battleResultDump
   battleResultDump: _rpcSafe(function () {
     try { return battleResultDump(); } catch (e) { return { ok: false, err: String(e) }; }
@@ -10991,6 +11146,50 @@ rpc.exports = {
           if (!ptrOk(c)) { r.err = "没找到商店实例"; }
           else {
             const sc = c.add(0x100).readPointer();
+            if (!ptrOk(sc)) { r.err = "controller 为空"; }
+            else {
+              const m = _findMethodNP(g_il2cpp.object_get_class(sc), "SetScrollBarValue", 1);
+              if (!m) { r.err = "没找到 SetScrollBarValue(1)"; }
+              else {
+                const val = Memory.alloc(16); val.writeFloat(v);
+                const args = Memory.alloc(8); args.writePointer(val);
+                const ex = Memory.alloc(8); ex.writePointer(ptr(0));
+                g_il2cpp.runtime_invoke(m, sc, args, ex);
+                r.ex = String(ex.readPointer());
+                r.ok = ex.readPointer().isNull();
+                if (!r.ok) r.err = "调用抛异常";
+              }
+            }
+          }
+        } catch (e) { r.err = "" + e; }
+        g_pressRes = r;
+      });
+      out.queued = true; out.id = id;
+      return out;
+    } catch (e) { out.err = String(e); return out; }
+  }),
+  // ★★cs147（2026-12-03，用户）：**公会列表滚动条定位** —— `ViewLabyrinthGuildSetting+0xD0` 控制器
+  //   （cs84 同一条字段链）的 `SetScrollBarValue(v)`，v∈[0,1]；用来"拖到显示对应公会"而不做真实 swipe：
+  //   每设一次上层重读 `labGuildCards`（~10ms）看目标卡是否露出。失败（没有这个方法/没控制器）⇒ ok=false
+  //   由上层回退到真实拖动。★实测（2026-12-04）：返回值恒 ok=true 但卡池一张没动，所以它只是"设了滚动条"，
+  //   上层仍必须靠真实拖动兜底。
+  labGuildScrollTo: _rpcSafe(function (v) {
+    const out = { queued: false, ok: false, v: v, err: null };
+    try {
+      if (!g_il2cpp) { out.err = "il2cpp 未就绪"; return out; }
+      if (!_dispInstall()) { out.err = "常驻钩子装不上" + (g_disp.err ? "：" + g_disp.err : ""); return out; }
+      const id = ++g_pressSeq;
+      g_pressRes = null;
+      g_dispQ.push(function () {
+        const r = { ok: false, v: v, type: "guildScroll", ex: null, cls: null, err: null, id: id, at: Date.now() };
+        try {
+          const vm = _viewManagerInst();
+          const cv = (vm && !vm.isNull()) ? vm.add(0x110).readPointer() : ptr(0);
+          if (!ptrOk(cv)) { r.err = "no-view"; }
+          else if (!/ViewLabyrinthGuildSetting/i.test(klassNameOf(cv))) { r.err = "not-guild:" + klassNameOf(cv); }
+          else {
+            const sc = cv.add(0xD0).readPointer();
+            r.cls = ptrOk(sc) ? klassNameOf(sc) : null;
             if (!ptrOk(sc)) { r.err = "controller 为空"; }
             else {
               const m = _findMethodNP(g_il2cpp.object_get_class(sc), "SetScrollBarValue", 1);
@@ -12271,10 +12470,9 @@ function _pathBtnNow(rootKind, pathArr, name, probe, deep) {
     }
     if (!ptrOk(comp)) { out.err = "没有 UIButton 组件"; out.ms = Date.now() - t0; return out; }
     // 按钮是否可用（disabled 时直调 onClick 会在游戏内部 NPE，2026-11-16 实测编组页 ButtonDecide）
-    try {
-      const en = _inv(comp, "get_isEnabled");
-      if (en && !en.isNull()) out.enabled = (en.add(0x10).readU8() !== 0);
-    } catch (e) {}
+    // ★2026-12-04：改走 `_btnGate`（同一判据 + 带 collider）；这一版只回传不拦（结算页靠重复点推进，先不动）
+    const tg = _btnGate(comp);
+    out.enabled = tg.enabled; out.collider = tg.collider;
     const fl = _onClickOf(comp);                       // 偏移走 g_fieldOff 缓存
     if (fl.err) { out.err = fl.err; out.ms = Date.now() - t0; return out; }
     out.off = fl.off;
@@ -13734,12 +13932,11 @@ function _evFindLive(needList) {
 
 /** 组件级触发：isEnabled 检查 → onClick → EventDelegate.Execute（与 _pathBtnNow 尾段同款）。 */
 function _btnCompPressNow(comp, probe) {
-  const out = { ok: false, probe: !!probe, enabled: null, cnt: null, via: null, ex: null, err: null };
+  const out = { ok: false, probe: !!probe, enabled: null, collider: null, cnt: null, via: null, ex: null, err: null };
   if (!ptrOk(comp)) { out.err = "按钮组件为空"; return out; }
-  try {
-    const en = _inv(comp, "get_isEnabled");
-    if (en && !en.isNull()) out.enabled = (en.add(0x10).readU8() !== 0);
-  } catch (e) {}
+  // ★2026-12-04：与 _pressCompNow 同一套同源判据（这里先只回传，不拦 —— 事件页现由"全部真卡入屏"挡）
+  const g = _btnGate(comp);
+  out.enabled = g.enabled; out.collider = g.collider;
   const fl = _onClickOf(comp);
   if (fl.err) { out.err = fl.err; return out; }
   if (!fl.list || fl.list.isNull()) { out.err = "onClick 列表为 null"; return out; }

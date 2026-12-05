@@ -1274,7 +1274,8 @@ private fun ScoreChaseCard(context: Context) {
                                 EventRetreatRule.Mode.ASSERT ->
                                     "断言模式：命中任意一条条件就撤退（已配 ${conds.count { it.ready }} 条）"
                                 EventRetreatRule.Mode.LOGIC ->
-                                    "逻辑模式：节点结束时按顺序判定（已配 ${logicRules.size} 条），其他时机不工作"
+                                    "逻辑模式：节点结束时按顺序判定（已配 ${logicRules.size} 条），" +
+                                        "其他时机不工作；标记每局从 0 起、上限 ${LogicRule.TOKEN_MAX}"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1565,7 +1566,8 @@ private fun LogicRuleEditor(
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
             "规则按顺序执行：修改标记后后面的规则立刻看到新值；遇到「撤退」或「停止运行」即停止。" +
-                "每个节点只判定一次：EX 战斗在预览页判（含事件里的 EX），其余在回地图时判。",
+                "每个节点只判定一次：EX 战斗在预览页判（含事件里的 EX），其余在回地图时判。" +
+                "每个标记每局初始为 0，上限 999（加/减超过范围按边界算）。",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -3668,7 +3670,7 @@ private fun GuideDialog(
             "授予「悬浮窗」权限，否则运行时看不到状态条。",
         ),
         "三、配置" to listOf(
-            "「刷开局」页 · 账号：选好服务器；B 服填账密，渠道服点「抓取」。刷开局方式选「接口」时需要账号，选「局内」则不需要。",
+            "「刷开局」页 · 账号：先选好服务器。刷开局方式选「局内」时账密可以空着（只用得上服务器）；选「接口」才需要账号 —— B 服填账密，渠道服点「抓取」。",
             "「策略」页：Boss 区、运行次数、开局角色等按需调整。",
         ),
         "四、开跑" to listOf(

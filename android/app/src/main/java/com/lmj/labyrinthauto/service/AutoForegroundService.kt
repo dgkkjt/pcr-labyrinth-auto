@@ -410,15 +410,20 @@ class AutoForegroundService : Service() {
                             // ★★2026-11-12（用户反馈 iiii：0.6.14 "设置跑 10 次，刷完一次就运行结束"）：
                             //   上一局**正常完成**时会 [bringAssistantToFront] 把助手带回前台；
                             //   下一局如果直接进 MazeLoop，主循环第一轮读到"前台=助手"就判切走 →
-                            //   「第 2 局没跑完 → 运行结束」。⇒ 每局开始前先把游戏顶回前台（am start
-                            //   不重启进程、保留游戏内状态），再等它真的到前台。
+                            //   「第 2 局没跑完 → 运行结束」。⇒ 每局开始前先把游戏顶回前台，再等它真的到前台。
+                            //   ★2026-12-03 更正：这里原来注释写"am start 不重启进程、保留游戏内状态"——**错**。
+                            //   对运行中的游戏发 launcher 组件（PermissionActivity）会重走启动链、重建 Unity，
+                            //   进程 ~2.7s 后自退；这一局正是"进程不能动"的场景 ⇒ 必须 single-top 顶任务。
                             if (idx > 1) {
                                 val fg = runCatching {
                                     com.lmj.labyrinthauto.input.Foreground.packageName(force = true)
                                 }.getOrNull()
                                 if (fg != GameProcess.pkg()) {
                                     AppState.addLog("第 $idx 局开始前：前台是 ${fg ?: "读不到"} → 先把游戏带回前台")
-                                    GameProcess.launch(applicationContext)
+                                    // single-top 顶不起来（读不到任务）才退旧路 —— 否则下一局必然
+                                    // 被判"前台不是游戏"直接结束（0.6.14 那个坑）
+                                    if (FridaInjector.gamePid() <= 0) GameProcess.launch(applicationContext)
+                                    else if (!GameProcess.bringToFront()) GameProcess.launch(applicationContext)
                                     val ft = SystemClock.elapsedRealtime()
                                     while (SystemClock.elapsedRealtime() - ft < 10_000L) {
                                         val p = runCatching {

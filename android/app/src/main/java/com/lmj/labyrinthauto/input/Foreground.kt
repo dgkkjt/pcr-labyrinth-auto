@@ -67,6 +67,10 @@ object Foreground {
     fun armSwitchWatch(gamePkg: String) {
         armedGamePkg = gamePkg
         switchedAwayPkg = null
+        // ★2026-12-04：**丢掉前台缓存**。局内"杀游戏重开本轮"会先收闸再开闸，而收闸期间
+        //   缓存里很可能还留着"助手/桌面"（正是收闸的原因）⇒ 开闸后第一拍若命中这个旧缓存，
+        //   `frontOk()` 会拿它当成"用户切走了"直接中止。开闸之后必须现读一次。
+        cachedAt = 0L
     }
 
     /** 收闸：一次运行结束（正常/中止都调），之后随便切应用都不再记账。 */

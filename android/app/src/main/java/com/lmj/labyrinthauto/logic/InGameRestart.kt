@@ -4,6 +4,7 @@ import android.content.Context
 import org.json.JSONObject
 import com.lmj.labyrinthauto.core.AppState
 import com.lmj.labyrinthauto.frida.AgentApi
+import com.lmj.labyrinthauto.frida.FridaInjector
 import com.lmj.labyrinthauto.frida.GameProcess
 import com.lmj.labyrinthauto.input.Foreground
 import kotlinx.coroutines.delay
@@ -66,12 +67,16 @@ object InGameRestart {
             return false
         }
 
-        // ⓪ 游戏必须在前台（上一局正常退出后助手会被带回前台）：am start 幂等 ——
-        //   进程活着就只是把窗口顶上来，**不会**重启进程、不触发资产重载。
+        // ⓪ 游戏必须在前台（上一局正常退出后助手会被带回前台）。
+        //   ★2026-12-03 更正：这里原来写"am start 幂等、进程活着只顶窗口"——**实测是错的**。
+        //   PCR 的 launcher 组件是 PermissionActivity，对运行中的游戏发它会把启动链重走一遍
+        //   （PermissionActivity → AnnouncementActivity → MainActivity），Unity 被重建、约 2.7s 后
+        //   进程 exit(0) 自退。这条路径的本意就是"进程不动、只回标题"，所以必须用 single-top 顶任务。
         val pkg = GameProcess.pkg()
         if (Foreground.packageName(force = true) != pkg) {
-            AppState.addLog("游戏内重启：游戏不在前台 → 先调起（am start，进程不动）")
-            if (!GameProcess.launch(ctx, pkg)) return false
+            AppState.addLog("游戏内重启：游戏不在前台 → 顶到前台（single-top，不重启 Unity）")
+            val ok = if (FridaInjector.gamePid() > 0) GameProcess.bringToFront(pkg) else GameProcess.launch(ctx, pkg)
+            if (!ok) return false
             val f0 = android.os.SystemClock.elapsedRealtime()
             var front = false
             while (android.os.SystemClock.elapsedRealtime() - f0 < FRONT_WAIT_MS) {

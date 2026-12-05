@@ -5,6 +5,7 @@ import android.os.SystemClock
 import com.lmj.labyrinthauto.core.AppState
 import com.lmj.labyrinthauto.core.CenterTapGate
 import com.lmj.labyrinthauto.core.LabBtnStore
+import com.lmj.labyrinthauto.core.LogFile
 import com.lmj.labyrinthauto.core.OverlayStatus
 import com.lmj.labyrinthauto.frida.AgentApi
 import com.lmj.labyrinthauto.frida.AgentBridge
@@ -47,6 +48,50 @@ object InGameReroll {
     /** 单次找按钮的总时限（超时才算失败） */
     private const val FIND_MS = 8_000L
 
+    /** ★2026-12-04：一轮运行里最多允许"杀进程重开本轮"几次（卡在加载中 / 提交结果不确定） */
+    private const val MAX_ROUND_RESTARTS = 5
+
+    /** 最近一次 `labGuildCards` 报上来的屏幕逻辑尺寸（公会卡坐标同一坐标系） */
+    @Volatile
+    private var guildW: Int = 1920
+    @Volatile
+    private var guildH: Int = 1080
+
+    /**
+     * ★2026-12-04（用户）：**撤退 → 确认之间让确认框弹完**。
+     *
+     * 直调链现在比弹窗动画还快：读到两键集就立刻投确认，实测那一下确认框还没完全弹出来
+     * （用户："倒也不是什么问题，但我觉得可以稍微慢一点，200ms左右"；试过 100ms 觉得太赶，改回 200ms）。
+     * 这是**节奏**而不是状态判据 —— 该有的"能不能点"判定仍由按钮自己的 `isEnabled` 给（同源闸门），
+     * 所以只是退让一点时间给客户端的入场动画，不是拿等待换准确。
+     */
+    private const val CONFIRM_SETTLE_MS = 200L
+
+    /**
+     * ★2026-12-04（用户）：**提交类按钮的结果不确定**（投递超时 / onClick 抛异常 / RPC 无回包）。
+     *
+     * `ok=false` 不都等于"没点过"：
+     *   · `没找到节点`/`不在屏内`/`没有按钮组件`/`blocked` ⇒ 连 onClick 都没调到，**确定没投**；
+     *   · `投递超时：游戏线程 Xms 内没执行` ⇒ 这一发**还在队列里**，之后可能迟到执行；
+     *   · `EventDelegate.Execute 抛异常` ⇒ onClick 已经跑了；
+     *   · 返回 null（RPC 无回包）⇒ 连投没投都不知道。
+     * 后三种一律不许重投（重投 = 同一个提交打两次，客户端回「错误代码 205 / 回到标题界面」）。
+     * 见到它就置位，[runBody] 杀掉游戏重开本轮（不计次）。
+     */
+    @Volatile
+    var submitUncertain = false
+        private set
+
+    /** `ok=false` 的这一发到底是"确定没投"（可重投）还是"可能已投"（绝不能再投）。 */
+    private fun pressUncertain(r: JSONObject?): Boolean {
+        if (r == null) return true                    // RPC 无回包：不知道投没投
+        if (r.optBoolean("blocked")) return false     // 我们主动没投（闸门）
+        if (r.optBoolean("ok")) return false
+        val err = r.optString("err")
+        if (err.isBlank()) return true                // 说失败又不给原因 ⇒ 不猜
+        return err.contains("抛异常") || err.contains("投递超时")
+    }
+
     /**
      * ★**学习档**单次 `labBtn` 的调用时限（2026-10-31 修「撤退失败 → 局内刷开局停手」）。
      *
@@ -65,6 +110,9 @@ object InGameReroll {
      *  实测页面切换/弹窗出现大约 150~400ms，200ms 足够且不浪费。 */
     private const val POLL_MS = 200L
 
+    /** ★2026-12-04：等弹窗按钮集专用（比 [POLL_MS] 细）——"框已经弹出来了，但我们隔一拍才看见"那点延迟就来自这里 */
+    private const val DLG_POLL_MS = 60L
+
     /**
      * ★"刚点完/刚切页"的固定小延迟（2026-10-19 用户：点太快的地方加 100~200ms）。
      * 只用在**没有状态可等的**场合（点完地图、关完弹窗这类切页动作），
@@ -80,6 +128,12 @@ object InGameReroll {
 
     /** 公会列表是否被拖过（选过靠后的公会）；下次选人前先拖回最左 */
     private var guildListScrolled = false
+
+    /**
+     * 本次撤退里 HUD「撤退」是否已经直调过（用户 2026-12-03："每个按钮直调只触发一次"）。
+     * 每次 [retreat] 开头清零：一次撤退尝试内只投一次，投过就只等确认窗，绝不重投。
+     */
+    private var hudRetirePressed = false
 
     /** ★上一次 run 实际刷到的轮数（结束提示"跑了 N 轮"用；run 开始时清零） */
     @Volatile
@@ -108,7 +162,7 @@ object InGameReroll {
      */
     suspend fun retreatNow(input: InputBackend): Boolean {
         val top = AgentApi.uiSig()?.optString("top").orEmpty()
-        if (top.contains("QuestFailed")) return retreatFromFailPage(input)
+        if (top.contains("QuestFailed")) return retreatFromFailPage()
         if (classifyScene() == Scene.BATTLE) {
             AppState.addLog("撤退：当前在战斗/任务面板 → 不在战斗中强行点，交给上层清现场")
             return false
@@ -197,7 +251,9 @@ object InGameReroll {
         if (!atTop) {
             // 实测 2026-10-19：跑到一半前台被打回助手（前台=com.lmj.labyrinthauto）→ 顶起游戏再来一次
             AppState.addLog("局内刷开局：导航没到 top → 重新顶起游戏再试一次")
-            GameProcess.launch(ctx)
+            // ★2026-12-03：进程在跑就只顶任务（发 launcher intent 会重建 Unity ⇒ 游戏自退）；
+            //   顶不起来（读不到任务/栈顶，老系统上 normal）才退旧路，宁可重建也别留个"谁都到不了前台"。
+            if (gamePid().isEmpty() || !GameProcess.bringToFront()) GameProcess.launch(ctx)
             delay(2_500)
             atTop = Navigator.goToLabyrinthTop(input, ctx = ctx)
         }
@@ -211,7 +267,19 @@ object InGameReroll {
         //   从这一刻起，任何一次前台读取只要明确读到"不是游戏"就锁存，直到本次运行结束；
         //   放这么晚是为了不把启动阶段（前台本来是助手、脚本自己还要把游戏顶起来）误判成切屏。
         Foreground.armSwitchWatch(GameProcess.pkg())
-        for (i in 1..nMax) {
+        // ★2026-12-04（用户）：`for (i in 1..nMax)` → `while`，为的是**重开本轮不计次**：
+        //   提交类按钮出现"可能已投"（投递超时/抛异常/无回包）或"卡在加载中"时，
+        //   只能杀进程重来这一轮，这一轮不该消耗计划次数（用户：那一发不是"刷失败"，是被搅了）。
+        var i = 1
+        /**
+         * **连续**"杀进程重开本轮"的次数（防死循环）。
+         * ★2026-12-04（用户）：原来是一轮运行内累计、成功也不清零 —— 实测 592 轮里偶发 6 次
+         *   （约 1%）就把 5 次预算耗尽，第 6 次无处可去、整轮停手。语义改成**连续**：
+         *   [enterOnce] 成功一次就清零（环境正常，之后的偶发故障可以再给预算）；
+         *   只有连续 5 次都进不去才说明环境真坏了，那时停手。
+         */
+        var restarts = 0
+        while (i <= nMax) {
             // ★2026-11-09（用户要求）：**切应用自动中止** —— 前台不是游戏就整条链停手。
             if (!frontOk()) return false
             lastAttempt = i                    // ★结束提示"跑了 N 轮"用（service 的 finally 读）
@@ -219,10 +287,65 @@ object InGameReroll {
             // ★悬浮窗第二格（2026-10-19 用户）：刷开局阶段写"正在刷第几轮"
             //   （后面 MazeLoop 接管时会改成"第 N 层"，不冲突；"不限"就不带分母）
             OverlayStatus.setFloor(if (unlimited) "刷开局 第 $i 轮" else "刷开局 $i/$nMax 轮")
+            submitUncertain = false
             if (!enterOnce(input, cfg.guildId, cfg.difficulty)) {
-                AppState.addLog("局内刷开局·第 $i 次：进迷宫失败 → 停手")
+                LogFile.raw(
+                    "ENTER_ONCE_FAIL",
+                    "i=$i uncertain=$submitUncertain view=${Navigator.currentViewId()}",
+                )
+                if (submitUncertain && gamePid().isNotEmpty() && restarts < MAX_ROUND_RESTARTS) {
+                    // ★2026-12-04（用户）：**唯一的自愈 = 杀掉游戏重开本轮**，且**不计次**。
+                    //
+                    //   进了迷宫页却 9s 没落 264，本地就没有任何"取消/回滚"入口了：
+                    //   2026-12-04 实机抓过现场（连上代理看对象）：画面上是游戏自己的 `PartsLoad`
+                    //   加载层，确认框还在、退场 tween 一次都没启动，`viewId` 一直 263，
+                    //   但游戏主循环还在正常走帧、12 分钟也不恢复 ⇒ 不是我们点错、也不会自愈。
+                    //   补投一发确实能逼出「错误代码 205 / 回到标题界面」（证明第一发早被服务端受理），
+                    //   但用户明确否掉这条路（部分渠道服异常掉线会引出更大麻烦）—— 只杀进程重开。
+                    //   提交类按钮"可能已投"（投递超时/抛异常/无回包）同理：请求可能已经在服务器上了，
+                    //   再投一次就是重复提交（2026-12-04 00:21 的 205 就是这么来的）。
+                    //   这一发不是"刷开局失败"，是被搅了 ⇒ 不能算掉计划里的一次。
+                    restarts++
+                    AppState.addLog(
+                        "局内刷开局·第 $i 次：没落 264 / 提交结果不确定 → 杀掉游戏重开本轮" +
+                            "（连续第 $restarts/$MAX_ROUND_RESTARTS 次，不计次）",
+                    )
+                    LogFile.raw("ROUND_RESTART", "i=$i n=$restarts")
+                    submitUncertain = false
+                    // ★★2026-12-04：这一杀是**我们自己**发起的 —— 前台会短暂变成助手/桌面，
+                    //   而 [frontOk] 把"前台不是游戏"一律当用户切屏（锁存 + 抛 AbortedException）
+                    //   ⇒ 实测 00:47 那轮：杀完游戏就再没起来，日志停在「停手：前台已切到 com.lmj.labyrinthauto」，
+                    //   重启成了死路。⇒ 杀之前收闸，等游戏重新回到前台、导航回 259 之后再开闸（开闸顺带清锁存）。
+                    //   这段时间里用户真切走不会被记账（窗口 = 冷启动 + 导航），但这是"自己杀自己拉起"的
+                    //   固有代价；收窄它的方式是把重开做短，而不是把 kill 换成别的动作。
+                    Foreground.disarmSwitchWatch()
+                    GameProcess.kill()
+                    delay(1_500)
+                    // 重开 = 冷启动：进程 → 前台 → agent → **导航回 259**（enterOnce 只认 259 起手，
+                    //   不重新导航的话会从 TITLE/HOME 直接当"已在 264"往下走）。
+                    if (!ensureGameReady(ctx)) {
+                        AppState.addLog("局内刷开局·第 $i 次：重开本轮时游戏没能重新起来 → 停手")
+                        return false
+                    }
+                    if (!Navigator.goToLabyrinthTop(input, ctx = ctx)) {
+                        AppState.addLog("局内刷开局·第 $i 次：重开本轮后没走回黎明界 top → 停手")
+                        return false
+                    }
+                    Foreground.armSwitchWatch(GameProcess.pkg())
+                    continue                    // ★不 i++ ⇒ 同一轮重来
+                }
+                if (submitUncertain) {
+                    AppState.addLog(
+                        "局内刷开局·第 $i 次：没能重开本轮" +
+                            "（连续重开已达上限 $restarts/$MAX_ROUND_RESTARTS 或游戏已不在）→ 停手",
+                    )
+                } else {
+                    AppState.addLog("局内刷开局·第 $i 次：进迷宫失败 → 停手")
+                }
                 return false
             }
+            // ★2026-12-04（用户）：进图成功一次 ⇒ 「连续重开」计数清零（见 restarts 的注释）
+            restarts = 0
             // ★刚进图/刚关掉出发奖励，地图数据可能还没刷出来 ⇒ 先给一拍再读（[SETTLE_MS]）
             delay(SETTLE_MS)
             val nodes = waitMap()
@@ -256,13 +379,16 @@ bossQuestByArea = j.bossQuestByArea,
             val why = j.fail.joinToString("；")
             AppState.addLog("局内刷开局·第 $i 次不合格：$why → 撤退重来")
             // ★悬浮窗第三格（2026-10-19 用户）：**上一次**不合格的理由，一直留到下一轮判定出来为止
-            OverlayStatus.setState("不合格：$why")
+            // ★2026-12-04（用户）：悬浮窗**只显示第一条理由** —— 多条并排会把第三格撑成两行、反而看不清；
+            //   完整清单仍写日志（上面那行），复盘要看全部。
+            OverlayStatus.setState("不合格：${j.fail.firstOrNull() ?: why}")
             if (!retreat(input)) {
                 AppState.addLog("局内刷开局：撤退失败 → 停手")
                 return false
             }
             // ★2026-11-09：600 → SETTLE_MS(200)。下一轮 [enterOnce] 开头还会等页面，不需要在这里多睡。
             delay(SETTLE_MS)
+            i++                                  // ★重开本轮的分支在上面 `continue`，不会走到这里
         }
         AppState.addLog("局内刷开局：$nMax 次都不合格 → 停手")
         return false
@@ -333,8 +459,21 @@ bossQuestByArea = j.bossQuestByArea,
     /** 把游戏顶到前台（已在就秒过）；切不过去返回 false。 */
     private suspend fun bringGameFront(ctx: Context): Boolean {
         if (Foreground.isGameForeground(GameProcess.pkg())) return true
-        AppState.addLog("局内刷开局：游戏不在前台 → 切过去")
-        GameProcess.launch(ctx)
+        // ★★2026-12-03（用户："开局杀游戏我可以理解，但杀了之后为什么没拉起"）：
+        //   **进程在跑就一定不要走 [GameProcess.launch]** —— 那条路发的是 launcher 组件（PermissionActivity），
+        //   对运行中的游戏会重走启动链、把 Unity 重建，实测 2.7s 后进程 exit(0) 自退
+        //   （logcat：`PermissionActivity` → `AnnouncementActivity` → `MainActivity` → `has died: fg TOP`）。
+        //   现在改成 single-top 顶任务（pid 不变、Unity 不重建）；只有真的没进程时才调起。
+        if (gamePid().isNotEmpty()) {
+            AppState.addLog("局内刷开局：游戏不在前台 → 提到前台（single-top，不重启 Unity）")
+            if (!GameProcess.bringToFront()) {
+                AppState.addLog("[!] 局内刷开局：single-top 顶前台没成 → 退旧路调起（可能重建 Unity）")
+                GameProcess.launch(ctx)
+            }
+        } else {
+            AppState.addLog("局内刷开局：游戏不在前台 → 进程也不在 → 调起它")
+            GameProcess.launch(ctx)
+        }
         val t0 = SystemClock.elapsedRealtime()
         while (SystemClock.elapsedRealtime() - t0 < 20_000L) {
             if (Foreground.isGameForeground(GameProcess.pkg())) return true
@@ -390,6 +529,52 @@ bossQuestByArea = j.bossQuestByArea,
      * 点空了（没换页）就再点，最多 3 次。
      */
     private suspend fun chainStart(input: InputBackend): Int? {
+        // ★★2026-12-03（用户）：改**直调一次**（`pressStartBtn` = ViewLabyrinthTop.challengeButton(+0xE8).Button）
+        //   + 状态判定（等 263/264）。直调没投出去（ok=false＝根本没点）才允许退一次坐标；
+        //   投递生效但页面没变 ⇒ 停手报错（再点也不会变）。
+        // ★2026-12-04（用户）：**同源闸门**（gate=true）—— 出发这颗按钮游戏自己 disable 着时（正在转场/处理上一步）
+        //   直调一定打不进去；此时只能等它开，退坐标点也是点在 disabled 按钮上（白点 + 白等）。
+        var pr: JSONObject? = null
+        var blocked = false
+        val g0 = SystemClock.elapsedRealtime()
+        while (true) {
+            pr = runCatching { AgentApi.pressStartBtn(gate = true) }.getOrNull()
+            if (pr?.optBoolean("ok") == true) break
+            if (pr?.optBoolean("blocked") == true) {
+                blocked = true
+                if (SystemClock.elapsedRealtime() - g0 >= 3_000L) break
+                delay(POLL_MS)
+                continue
+            }
+            break
+        }
+        if (pr?.optBoolean("ok") == true) {
+            AppState.addLog("局内刷开局：点「出发」（直调 pressStartBtn）")
+            val v = waitView(setOf(263, 264), 4_000L)
+            if (v == 263 || v == 264) {
+                AppState.addLog("局内刷开局：链A（出发）完成 → 出口 viewId=$v")
+                return v
+            }
+            AppState.addLog("[✗] 链A：直调「出发」已生效但 4s 内页面没变（viewId=${Navigator.currentViewId()}）→ 停手")
+            return null
+        }
+        if (blocked) {
+            AppState.addLog(
+                "[✗] 链A：「出发」3s 内一直不可点（${pr?.optString("err") ?: "?"}）→ 停手" +
+                    "（不退坐标：游戏自己说不能点，点也只会被吞）",
+            )
+            return null
+        }
+        if (pressUncertain(pr)) {
+            // ★2026-12-04：`ok=false` 里"投递超时 / 抛异常 / 无回包"**不等于没点**——请求可能已经发出去了。
+            submitUncertain = true
+            AppState.addLog(
+                "[✗] 链A：「出发」这一发结果不确定（${pr?.optString("err").orEmpty().ifBlank { "无回包" }}）" +
+                    "→ 不重投（重复提交会触发 205），交给外层重开本轮",
+            )
+            return null
+        }
+        AppState.addLog("局内刷开局：出发直调没成（${pr?.optString("err") ?: "无响应"}）→ 退坐标点一次")
         val b = findBtn("labyrinth_thumb_start", FIND_MS)
         if (b == null) {
             AppState.addLog("局内刷开局：${FIND_MS / 1000}s 内没找到「出发」")
@@ -457,6 +642,7 @@ bossQuestByArea = j.bossQuestByArea,
         var taps = 0
         var unknownSaid = false
         var looseHits = 0
+        val pressedDlg = HashSet<String>()      // 已直调过的弹窗实例（用户：每颗按钮只调一次）
         while (SystemClock.elapsedRealtime() - t0 < timeoutMs) {
             if (!frontOk()) return false
             val q = AgentApi.labCharaPageQuick()
@@ -497,25 +683,54 @@ bossQuestByArea = j.bossQuestByArea,
                         if (whitelist.contains(b.optString("name"))) { hit = b; break }
                     }
                 }
-                if (hit != null && taps < 16) {
+                if (hit != null) {
+                    val btn = hit.optString("name")
+                    // ★2026-12-03（用户）：**每个弹窗实例只直调一次**（按顶层 GameObject 指针区分实例；
+                    //   读不到指针才退回"类名+按钮名"）。同一实例投过就只等它关，绝不重投。
+                    val ptr = runCatching { AgentApi.labDlgBox() }.getOrNull()?.optString("ptr").orEmpty()
+                    val key = if (ptr.isBlank() || ptr == "null") "$dlgTop|$btn" else ptr
+                    if (!pressedDlg.add(key)) {
+                        awaitUntil(1_000L) {
+                            val c = AgentApi.labDlgClosing()
+                            c == null || c.optBoolean("closing", false) ||
+                                c.optString("top").orEmpty() != dlgTop
+                        }
+                        continue
+                    }
                     taps++
-                    // ★★2026-11-09（和"三选一"同一思路）：**每次都点，坐标用这一拍现读的**。
-                    //   弹窗展开动画里读到的坐标会漂（实测 y 944→960）⇒ 第一下会点空；
-                    //   但**下一拍重读就是新坐标**，直接补点即可 —— 不需要"先等坐标稳定"（白等 200ms）。
-                    //   点完只探 450ms：**检测到"开始关闭"就停**，没关就下一拍重取坐标再点。
-                    AppState.addLog(
-                        "局内刷开局：链C·点掉一层「${hit.optString("name")}」" +
-                            "(${hit.optInt("x")},${hit.optInt("y")})",
-                    )
-                    input.tap(hit.optInt("x"), hit.optInt("y"))
-                    awaitUntil(450L) {
+                    AppState.addLog("局内刷开局：链C·直调「$btn」（第 $taps 层 ｜$dlgTop）")
+                    // ★2026-12-03：先等这层弹窗入场 tween 停稳再投 —— 投早了会被动画吞掉，
+                    //   而本链「每实例只投一次」⇒ 被吞就等于这层白等 30s。
+                    awaitUntil(2_500L) {
+                        val b = runCatching { AgentApi.labDlgBox() }.getOrNull()
+                        b == null || !b.optBoolean("opening", false)
+                    }
+                    val pr = pressStepWait("^$btn$", totalMs = 3_000L)
+                    if (pr?.optBoolean("ok") != true) {
+                        if (pr?.optBoolean("blocked") == true) {
+                            // ★2026-12-04：同源闸门拒投（这层按钮还 disabled）⇒ 这一发**等于没投**：
+                            //   把它从"已投过"里撤回，等按钮放开后重投；不退坐标（disabled 按钮点了也被吞）。
+                            pressedDlg.remove(key)
+                            AppState.addLog(
+                                "局内刷开局：链C「$btn」暂不可点（${pr.optString("err")}）→ 等它开再投",
+                            )
+                            delay(POLL_MS)
+                            continue
+                        }
+                        AppState.addLog(
+                            "[!] 链C：直调「$btn」没成（${pr?.optString("err") ?: "无响应"}）→ 退坐标补一次",
+                        )
+                        input.tap(hit.optInt("x"), hit.optInt("y"))
+                    }
+                    awaitUntil(1_200L) {
                         val c = AgentApi.labDlgClosing()
                         c == null || c.optBoolean("closing", false) ||
                             c.optString("top").orEmpty() != dlgTop
                     }
                     continue
                 }
-                if (hit == null && !unknownSaid) {
+                // 走到这里 ⇒ 顶层弹窗里没有白名单按钮（有的话上面已 continue）
+                if (!unknownSaid) {
                     unknownSaid = true
                     AppState.addLog("[!] 链C：弹窗里没有白名单按钮（${pageSig()}）→ 只等不点")
                 }
@@ -550,6 +765,87 @@ bossQuestByArea = j.bossQuestByArea,
      * 两步：①先等弹窗**铺稳**（坐标连续两次一致）；②点了**没离开公会页就再点**（最多 3 次）。
      */
     private suspend fun tapStartConfirm(input: InputBackend): Boolean {
+        // ★★2026-12-03（用户）：直调「出发」**一次**；生效判据 = 确认框开始消失（本地 tween，比 viewId 变早）；
+        //   然后等 264 **且** 顶框已经是"进入迷宫后的确认框"，才交给入场链（否则会在空窗期乱判）。
+        //   2026-12-03 实机实测：`root="top"` 精确命中确认框那颗（`onClickStart` → `PartsDialogLabyrinthEnterConfirm`）；
+        //   用整树查会在「确认框本来就开着」时命中下面那层 ⇒ 用错公会出发。
+        //
+        // ★★2026-12-03 23:26:45 实测（第 4 轮）：选完公会 **762ms** 就投 ⇒ `Execute` 返回 ok、`onClickStart`
+        //   也确实跑了，但确认框没关、264 也没来 —— 直调同样会被**弹窗入场动画**吞掉（和事件页"选卡太早"同一类）。
+        //   ⇒ 投之前先等入场 tween 停稳（`labDlgBox.opening`），这是"现在能不能点"的判据，不是加等待。
+        val settled = awaitUntil(3_000L) {
+            val b = runCatching { AgentApi.labDlgBox() }.getOrNull()
+            b == null || !b.optBoolean("opening", false)
+        }
+        if (!settled) AppState.addLog("[!] 局内刷开局：确认框 3s 还没入场停稳 → 照常直调（投不进就退坐标）")
+        var r = pressStepWait("^StartButton$", "top", totalMs = 3_000L)
+        if (r?.optBoolean("ok") != true && r?.optBoolean("blocked") == true) {
+            // ★2026-12-04：同源闸门拒投 = 这颗按钮游戏自己 disable 着（还在转场/处理选公会）
+            //   ⇒ 只再等一轮，**不退坐标**：点在 disabled 按钮上必然被吞，等于白点。
+            AppState.addLog("局内刷开局：「确认出发」暂不可点（${r.optString("err")}）→ 再等 3s")
+            r = pressStepWait("^StartButton$", "top", totalMs = 3_000L)
+        }
+        if (r?.optBoolean("ok") != true) {
+            if (r?.optBoolean("blocked") == true) {
+                AppState.addLog(
+                    "[✗] 链B：「确认出发」6s 内一直不可点（${r.optString("err")}）→ 停手" +
+                        "（不退坐标；这不是「点空」，是游戏没放开这颗按钮）",
+                )
+                return false
+            }
+            if (pressUncertain(r)) {
+                // ★2026-12-04：跟链A 同理 —— 结果不确定时**不许**再投、也不许退坐标点。
+                submitUncertain = true
+                AppState.addLog(
+                    "[✗] 链B：「确认出发」这一发结果不确定（${r?.optString("err").orEmpty().ifBlank { "无回包" }}）" +
+                        "→ 不重投（重复提交会触发 205），交给外层重开本轮",
+                )
+                return false
+            }
+            AppState.addLog("局内刷开局：「确认出发」直调没成（${r?.optString("err") ?: "无响应"}）→ 退坐标点一次")
+            return tapStartConfirmByTap(input)
+        }
+        // ★★2026-12-04（用户）：**只投一次，删掉"没测到关闭就补投"**。
+        //   出发是**提交类**按钮：客户端到底受理没受理，本地根本看不出来（请求在飞、框照旧不动），
+        //   再投一次就是"同一个按钮打两次"。2026-12-04 00:21:33 那一轮正是这样：
+        //   33.442 投第一发 → 36.158 按"框没动"补投第二发 → 客户端弹「错误代码 205 / 回到标题界面」。
+        //   ⇒ 只投一次；框变了/没变都只记现场，绝不再投。投递丢了就交给外层重开本轮。
+        val onc = r?.optJSONObject("onClick")?.optInt("count", -1) ?: -1
+        AppState.addLog(
+            "局内刷开局：点「确认出发」（直调 StartButton ｜via=${r?.optString("via")}" +
+                " node=${r?.optString("node")} btn=${r?.optString("btnCls")} onc=$onc）",
+        )
+        val closing = awaitUntil(2_500L) {
+            val c = AgentApi.labDlgClosing()
+            c == null || c.optBoolean("closing", false) || c.optString("top").isBlank()
+        }
+        val closing2 = closing
+        if (!closing2) AppState.addLog("[!] 局内刷开局：确认出发直调后 2.5s 没测到确认框关闭 → 继续等 264")
+        val v = waitView(setOf(264), 6_000L)
+        if (v != 264) {
+            // ★2026-12-04（用户定）：**只投一次，失败就交给外层杀进程重开本轮**，这里不补投、不探针。
+            //   现场已经抓过一次（12:27、14:12 两次卡的都是同一个样）：
+            //   画面是游戏自己的 `PartsLoad` 加载层，确认框还活着、退场 tween 一次没启动、viewId 一直 263，
+            //   游戏主循环仍在正常走帧、12 分钟也不恢复 ⇒ 客户端自己卡在进图转场上，我们无从下手。
+            //   所以判定只留一句：**9s（2.5+6）没到 264 = 卡死/结果不确定**，一律重开。
+            //   页已经离开 263（比如被打回 259）⇒ 这一发没进图，按普通"进迷宫失败"收摊，不用重开。
+            if (v == 263) submitUncertain = true
+            AppState.addLog(
+                "[✗] 链B 出口不对：确认出发后应在 264，实际 viewId=$v" +
+                    (if (v == 263) "（只投一次、不补投 → 杀进程重开本轮）" else "（页已离开公会页 → 按普通失败收摊）"),
+            )
+            return false
+        }
+        val hasDlg = awaitUntil(4_000L) {
+            val t = AgentApi.uiSig()?.optString("top").orEmpty()
+            t.isNotBlank() && t != "null"
+        }
+        if (!hasDlg) AppState.addLog("[!] 局内刷开局：已到 264 但没读到入场确认框 → 交给入场链按现场处理")
+        return true
+    }
+
+    /** 旧坐标链（只在直调压根没投出去时兜底）。 */
+    private suspend fun tapStartConfirmByTap(input: InputBackend): Boolean {
         waitStable("StartButton")
         val b = findBtn("StartButton", 2_000L) ?: return false
         // ★2026-11-09：统一走 [tapToView]，并用「确认框开始消失」判这一下生效
@@ -673,8 +969,30 @@ bossQuestByArea = j.bossQuestByArea,
     private suspend fun selectGuild(input: InputBackend, guildId: Int): Boolean {
         val want = GUILD_CN[guildId] ?: return false
 
-        // ① 先看**当前位置**有没有（列表会保持上次选公会的大致位置，常常一读就中）
+        // ★★2026-12-03（用户）：**直调卡上的「选择」**（对象字段 `plate+0x50` 的 CustomUIButton）——
+        //   与卡片可见性/滚动位置无关，不需要 `fullyOnScreen`；生效判据 = 确认框出现（StartButton）。
+        //   卡片还没被滚动池创建（guild-not-found）才去设滚动条值（三档 0/0.5/1）后重试。
+        if (pressGuildCard(want)) return true
+        for (v in floatArrayOf(0f, 0.5f, 1f)) {
+            if (!frontOk()) return false
+            val s = runCatching { AgentApi.labGuildScrollTo(v) }.getOrNull()
+            if (s?.optBoolean("ok") != true) {
+                AppState.addLog("局内刷开局：滚动条定位不可用（v=$v ${s?.optString("err")}）→ 回退拖动")
+                break
+            }
+            delay(150)
+            if (pressGuildCard(want)) return true
+        }
+        AppState.addLog("局内刷开局：公会卡直调三档都没成 → 回退真实拖动")
+        // ★2026-12-04：**滑动坐标按实际屏幕/卡片行算**。原来写死 `1450,605 → 450,605`（按 1600×900 推的），
+        //   而这台 MuMu 是 1280×720 ⇒ 起点 x=1450 在屏幕外，`input swipe` 被系统忽略：
+        //   实测 12 次「往左翻」每次读回来的卡片列表一模一样（美食殿堂191/破晓551/咲恋911），
+        //   目标公会永远找不到 ⇒ 整轮刷开局失败。这里 y 取卡片行实际中心，x 取屏宽内 12%~88%。
         var btns = readCards()
+        val (sw, sh) = screenWH()
+        val dragY = btns.firstOrNull()?.optInt("y", -1)?.takeIf { it > 0 } ?: (sh * 0.67f).toInt()
+        val dragL = (sw * 0.12f).toInt()
+        val dragR = (sw * 0.88f).toInt()
         findGuildCard(btns, want)?.let { return tapGuildCard(input, it, want) }
 
         // ② 不在可见区 ⇒ 先**往右拖到最左**（左边可能还有被推出的卡）。
@@ -689,9 +1007,12 @@ bossQuestByArea = j.bossQuestByArea,
                 "局内刷开局：「$want」不在可见区 → 往右拖回左边" +
                     "（最左 x=$leftmost，可见=${namesBrief(btns)}）",
             )
-            input.swipe(450, 605, 1_450, 605, 500)        // 内容右移 = 露出左边
+            input.swipe(dragL, dragY, dragR, dragY, 700)   // 内容右移 = 露出左边
             delay(300)
             btns = readCards()
+            // ★2026-12-04：拖完**先直调**（池里这张卡被创建出来就够了，不用它整张露在屏内），
+            //   坐标点只作兜底 —— `readCards` 会剔掉半露的卡，光靠它可能"卡有了但找不到"。
+            if (pressGuildCard(want)) return true
             findGuildCard(btns, want)?.let { return tapGuildCard(input, it, want) }
         }
 
@@ -700,14 +1021,44 @@ bossQuestByArea = j.bossQuestByArea,
         while (fwdSteps++ < 12) {
             if (!frontOk()) return false
             AppState.addLog("局内刷开局：「$want」不在可见区 → 往左翻（可见=${namesBrief(btns)}）")
-            input.swipe(1_450, 605, 450, 605, 500)        // 内容左移 = 露出右边
+            input.swipe(dragR, dragY, dragL, dragY, 700)   // 内容左移 = 露出右边
             delay(300)
             btns = readCards()
+            if (pressGuildCard(want)) return true
             findGuildCard(btns, want)?.let { return tapGuildCard(input, it, want) }
         }
 
         AppState.addLog("局内刷开局：找不到公会「$want」（回拖 ${backSteps - 1} 屏 / 左翻 ${fwdSteps - 1} 屏）→ 失败")
         return false
+    }
+
+    /**
+     * ★★2026-12-03（用户）：**按公会名直调卡上的「选择」**，然后只 expect 确认框。
+     *
+     * 走对象字段（`PartsLabyrinthGuildSettingPlate+0x50` 的 `CustomUIButton` → onClick→EventDelegate.Execute），
+     * ⇒ 10 个公会**共用同一条字段路径**，不需要按公会分别探测路径，也不需要卡片在屏内。
+     *
+     * @return true = 直调投出**且**确认框已出现（StartButton 可见）
+     */
+    private suspend fun pressGuildCard(want: String): Boolean {
+        val r = runCatching { AgentApi.labGuildPress(want) }.getOrNull() ?: return false
+        if (r.optBoolean("ok") != true) {
+            val err = r.optString("err")
+            // guild-not-found = 这张卡还没被滚动池创建（正常，交给滚动条）；其它错误要留痕
+            if (!err.contains("guild-not-found")) {
+                AppState.addLog("局内刷开局：公会卡直调没成（$err）")
+            }
+            return false
+        }
+        AppState.addLog(
+            "局内刷开局：选公会「${r.optString("guild").ifBlank { want }}」（直调卡上的选择按钮 ｜ex=${r.optString("ex").ifBlank { "-" }}）",
+        )
+        // ★2026-12-03 实机探测：`StartButton` **只存在于确认框的 DialogArea 里**（公会列表 view 的子树里没有），
+        //   所以「它出现」= 确认框弹了。但**必须只认最上层**（root="top"）：若上一轮留着确认框没关，
+        //   直调卡片会**再叠一层**，整树查会命中下面那层（那层是别的公会 ⇒ 出发就用错了公会、白烧一张通行证）。
+        val got = awaitUntil(3_000L) { (AgentApi.findList("StartButton", "top")?.length() ?: 0) > 0 }
+        if (!got) AppState.addLog("[!] 局内刷开局：公会卡直调生效但确认框没出现 → 继续找卡")
+        return got
     }
 
     /** 公会名归一化：卡上实测会读成「破晓 之星」「王宫骑士团 （NIGHTMARE）」，去掉空白再比。 */
@@ -749,8 +1100,9 @@ bossQuestByArea = j.bossQuestByArea,
      */
     private suspend fun readCardsRaw(): List<JSONObject> {
         val r = runCatching { AgentApi.labGuildCards() }.getOrNull()
-        val w = r?.optInt("W", 1920) ?: 1920
-        val h = r?.optInt("H", 1080) ?: 1080
+        val w = r?.optInt("W", 0)?.takeIf { it > 0 } ?: 1920
+        val h = r?.optInt("H", 0)?.takeIf { it > 0 } ?: 1080
+        if (r != null && r.optBoolean("ok")) { guildW = w; guildH = h }
         val arr = r?.optJSONArray("cards")
         if (r != null && r.optBoolean("ok") && arr != null) {
             val raw = ArrayList<JSONObject>()
@@ -843,6 +1195,10 @@ bossQuestByArea = j.bossQuestByArea,
         )
     }
 
+    /** 屏幕逻辑尺寸（与卡片坐标同一坐标系，取自最近一次 `labGuildCards` 的 W/H）。 */
+    private fun screenWH(): Pair<Int, Int> = guildW to guildH
+
+
     /** 点一张公会卡，并等确认弹窗出来（没弹 ⇒ 返回 false，让上层重读再试）。 */
     private suspend fun tapCard(input: InputBackend, b: JSONObject): Boolean {
         // ★2026-11-09：切应用就让整条链停手，不在助手窗口上乱点
@@ -874,7 +1230,7 @@ bossQuestByArea = j.bossQuestByArea,
         val top = AgentApi.uiSig()?.optString("top").orEmpty()
         if (top.contains("QuestFailed")) {
             AppState.addLog("局内刷开局：停在战斗失败页 → 本局已废，点「结束」→「撤退（无报酬）」")
-            return if (retreatFromFailPage(input)) null else false
+            return if (retreatFromFailPage()) null else false
         }
         if (!Navigator.isLabyrinthView(vid0)) {
             // 已经不在迷宫（撤干净了）：作废标记没用了，清掉免得影响以后
@@ -963,33 +1319,67 @@ bossQuestByArea = j.bossQuestByArea,
 
     /**
      * ★战斗失败页的撤退（2026-10-19 用户截图定流程，路线 A）：
-     * 失败弹窗点「结束」→「结束确认」窗（取消/撤退（无报酬）/返回（有报酬））点「撤退（无报酬）」
-     * →（若还有确认窗则点右键）→ 等 259。
-     * 按钮定位**结构优先**（弹窗自己的按钮列表按 x 排序取位），文字精确匹配兜底；
-     * 整个查找在 [timeoutMs] 内多轮重试（同 `readRetry` 的精神）。找不到 → 按故障处理（停手）。
+     * 失败弹窗「结束」→「结束确认」窗（取消/撤退（无报酬）/返回（有报酬））「撤退（无报酬）」
+     * →（若还有二次确认则「确认」）→ 等 259。
+     *
+     * ★★2026-12-03 整改（用户："说好的直调呢？按 x 排第 2 颗这种取法根本保证不了点的是哪颗"）：
+     *   原来这里是 `findByStructureOrText` 的「弹窗按钮按 x 排序取第 pos 颗」+ **坐标 tap**。
+     *   **位置 ≠ 身份**：按钮集一变（少一颗/多一颗/被过滤掉）第 2 颗就可能落到右键；2026-12-02 04:47
+     *   实例里该作废的局最后弹了结算页 10200 还被记成下一局成绩。降序追溯：这条链从仓库第一笔提交
+     *   （`252047b`）起就是位置索引，直调版 [InGameRestart.retreatFromFailPageDirect] 只接在接口刷。
+     *   现在：**全程直调**（EventDelegate.Execute 投的是按钮实例，动画期最多无效、绝不会串到别的颗），
+     *   并在「确认窗」这一步加**按钮集闸门**（专项检查，仅此一处）：最上层弹窗必须自报
+     *   `ThreeButtonLeft/Center/Right` 三颗齐全才投 Center；自报的是别的按钮集就**停手报错**，绝不按位置猜。
+     *   ⚠直调不需要"等动画停稳"：节点还没建好就是"没点到"，重投不会重复提交。
      */
-    private suspend fun retreatFromFailPage(input: InputBackend): Boolean {
-        val end = findByStructureOrText("DialogQuestFailed", 0, "结束", 6_000L) ?: run {
-            AppState.addLog("[✗] 局内刷开局：失败页上找不到「结束」按钮 → 按故障处理，停手")
+    private suspend fun retreatFromFailPage(): Boolean {
+        runCatching { AgentApi.pressEnsure() }
+        // ①「结束」（DialogQuestFailed 上那颗节点名叫 UIButton_UnitList，名字误导，实为 onClickEndButton）
+        val end = pressStepWait("^UIButton_UnitList$")
+        if (end?.optBoolean("ok") != true) {
+            AppState.addLog("[✗] 局内刷开局：失败页「结束」直调没成（${end?.optString("err") ?: "无响应"}）→ 按故障处理，停手")
             return false
         }
-        input.tap(end.optInt("x"), end.optInt("y"))
-        AppState.addLog("局内刷开局：点「结束」(${end.optInt("x")},${end.optInt("y")})")
-        // 确认窗的类名实时读（DialogCommonBig/Small 都出现过，不写死）
-        val confirmTop = AgentApi.uiSig()?.optString("top").orEmpty().ifBlank { null } ?: "DialogCommonBig"
-        val retire = findByStructureOrText(confirmTop, 1, "撤退（无报酬）", 8_000L) ?: run {
-            AppState.addLog("[✗] 局内刷开局：结束确认窗上找不到「撤退（无报酬）」→ 按故障处理，停手")
+        AppState.addLog("局内刷开局：点「结束」（直调 UIButton_UnitList）")
+
+        // ②「结束确认」窗：按钮集必须是三键齐全（集不对 = 这不是我们认识的窗 → 停手，不猜）
+        val trio = waitDlgBtnSet(CONFIRM_3, 8_000L) ?: run {
+            AppState.addLog("[✗] 局内刷开局：没等到「取消/撤退/返回」三键确认窗 → 按故障处理，停手")
             return false
         }
-        input.tap(retire.optInt("x"), retire.optInt("y"))
-        AppState.addLog("局内刷开局：点「撤退（无报酬）」(${retire.optInt("x")},${retire.optInt("y")})")
-        // 「撤退（无报酬）」本身已是确认语义；若游戏再弹一个二次确认（右键），2s 内出现就点掉
-        val c = findBtn("TwoButtonRight", 2_000L)
-        if (c != null) {
-            waitStable("TwoButtonRight")
-            input.tap(c.optInt("x"), c.optInt("y"))
-            AppState.addLog("局内刷开局：点「确认」(${c.optInt("x")},${c.optInt("y")})")
+        val center = pressStepWait("^ThreeButtonCenter$")
+        if (center?.optBoolean("ok") != true) {
+            AppState.addLog("[✗] 局内刷开局：「撤退（无报酬）」直调没成（${center?.optString("err") ?: "无响应"}）→ 按故障处理，停手")
+            return false
         }
+        AppState.addLog("局内刷开局：点「撤退（无报酬）」（直调 ThreeButtonCenter ｜确认窗=${trio.first}）")
+
+        // ③ 二重确认：4s 内自报两键集（取消/确认）就投右键；没弹（直接回 259）也无妨，只投一次
+        val t1 = SystemClock.elapsedRealtime()
+        // ★三键窗关闭有动画：刚投完 Center 后它还会被读到几百毫秒 ⇒ 必须"先见过空档"才算另一扇窗回来
+        var gapSeen = false
+        while (SystemClock.elapsedRealtime() - t1 < 4_000L) {
+            if (Navigator.currentViewId() == Navigator.TARGET_VIEW) break
+            val (top2, names2) = dlgBtnSet()
+            if (names2.isEmpty()) gapSeen = true
+            if (names2.containsAll(CONFIRM_2)) {
+                settleConfirmBox()          // ★让二重确认框弹完再点（200ms，用户 2026-12-04）
+                val r = pressStepWait("^TwoButtonRight$")
+                AppState.addLog(
+                    if (r?.optBoolean("ok") == true) "局内刷开局：点「确认」（直调 TwoButtonRight ｜窗=$top2）"
+                    else "[!] 局内刷开局：二重确认直调没成（${r?.optString("err") ?: "无响应"}）→ 继续等 259",
+                )
+                break
+            }
+            // 空档之后又冒出三键集 = 停在的不是"二重确认"（走错路了）→ 不猜，停手
+            if (gapSeen && names2.containsAll(CONFIRM_3)) {
+                AppState.addLog("[✗] 局内刷开局：点完「撤退（无报酬）」后又见三键窗（$top2）→ 停手，不猜")
+                return false
+            }
+            delay(POLL_MS)
+        }
+
+        // ④ 等回到 259
         val t0 = SystemClock.elapsedRealtime()
         while (SystemClock.elapsedRealtime() - t0 < 12_000L) {
             if (Navigator.currentViewId() == Navigator.TARGET_VIEW) {
@@ -1002,44 +1392,127 @@ bossQuestByArea = j.bossQuestByArea,
         return false
     }
 
-    /**
-     * 失败页/确认窗按钮的统一查找：**结构优先 + 文字兜底 + 多轮重试**。
-     *
-     * ① 结构：`dialog(topCls)` 拿弹窗自己的按钮列表（agent 会学路径，之后直达），
-     *    按 **x 排序**取第 [pos] 颗 —— 失败弹窗两颗（结束|重新挑战）取 0 =「结束」；
-     *    结束确认窗三颗（取消|撤退|返回）取 1 =「撤退（无报酬）」；
-     * ② 文字兜底：结构没拿到（类名不符/按钮还没铺好）→ 按文字**整串相等**找
-     *    （不能模糊包含：确认窗的说明文字也含"撤退"）。
-     * 每轮先①后②，[timeoutMs] 内反复（与 `readRetry` 同一精神）。
-     */
-    private suspend fun findByStructureOrText(
-        topCls: String,
-        pos: Int,
-        text: String,
-        timeoutMs: Long,
-    ): JSONObject? {
-        val t0 = SystemClock.elapsedRealtime()
-        while (SystemClock.elapsedRealtime() - t0 < timeoutMs) {
-            // ① 结构：弹窗自己的按钮，按屏幕 x 排序
-            val d = AgentApi.dialog(topCls)
-            if (d?.optBoolean("open", false) == true) {
-                val btns = d.optJSONArray("buttons")
-                if (btns != null) {
-                    val sorted = (0 until btns.length())
-                        .mapNotNull { btns.optJSONObject(it) }
-                        .filter { it.optInt("x", -1) > 0 }
-                        .sortedBy { it.optInt("x") }
-                    sorted.getOrNull(pos)?.let { return it }
-                }
+    /** 「结束确认」三键窗的按钮身份（差一颗就不是我们认识的那扇窗） */
+    private val CONFIRM_3 = setOf("ThreeButtonLeft", "ThreeButtonCenter", "ThreeButtonRight")
+
+    /** 二重确认两键窗的按钮身份 */
+    private val CONFIRM_2 = setOf("TwoButtonLeft", "TwoButtonRight")
+
+    /** 最上层弹窗自报的按钮集：`顶层类名 to 按钮名集合`（**按名字，不看位置、不看动画**） */
+    private suspend fun dlgBtnSet(): Pair<String, Set<String>> {
+        val d = AgentApi.labDlgBtn("")
+        val top = d?.optString("top").orEmpty()
+        val names = HashSet<String>()
+        val arr = d?.optJSONArray("buttons")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() }?.let { names.add(it) }
             }
-            // ② 文字兜底（整串相等，防点进说明文字）
-            val arr = AgentApi.findTextList("Btn|Button", 30, null, "dialog")
-            firstMatch(arr) {
-                it.optString("text").replace("\n", "") == text && it.optInt("x", -1) > 0
-            }?.let { return it }
-            delay(GAP_MS)
+        }
+        return top to names
+    }
+
+    /**
+     * 等最上层弹窗自报出 [want] 这组按钮（**等齐再投**）。
+     * 超时返回 null，并把"最后读到的是哪一组"打出来——那就是"走错路"的证据。
+     *
+     * ★2026-12-04：轮询 200 → 60ms，并打一行耗时诊断。
+     *   实测"点完撤退 → 点确认"要 0.66~1.77s，这一行用来区分**是游戏弹框慢**（拍数多、读很快）
+     *   还是**我们读得慢**（读耗时合计占大头）——两种情况的修法完全不同。
+     */
+    private suspend fun waitDlgBtnSet(want: Set<String>, timeoutMs: Long): Pair<String, Set<String>>? {
+        val t0 = SystemClock.elapsedRealtime()
+        var lastTop = ""
+        var last: Set<String> = emptySet()
+        var polls = 0
+        var readMs = 0L
+        while (true) {
+            val r0 = SystemClock.elapsedRealtime()
+            val (top, names) = dlgBtnSet()
+            readMs += SystemClock.elapsedRealtime() - r0
+            polls++
+            if (names.isNotEmpty()) {
+                lastTop = top
+                last = names
+            }
+            if (names.containsAll(want)) {
+                val el = SystemClock.elapsedRealtime() - t0
+                if (el >= 300L) {
+                    AppState.addLog(
+                        "[diag] 等弹窗按钮集 ${want.joinToString("/")}：${el}ms（${polls} 拍，" +
+                            "读耗时合计 ${readMs}ms，中途读到 top=${lastTop.ifBlank { "-" }} " +
+                            "${last.joinToString("/").ifBlank { "-" }}）",
+                    )
+                }
+                return top to names
+            }
+            if (SystemClock.elapsedRealtime() - t0 >= timeoutMs) break
+            delay(DLG_POLL_MS)
+        }
+        if (last.isNotEmpty()) {
+            AppState.addLog(
+                "… 弹窗按钮集不对：top=${lastTop.ifBlank { "?" }} 读到=${last.joinToString("/")}" +
+                    "（需要 ${want.joinToString("/")}）→ 不猜",
+            )
         }
         return null
+    }
+
+    /**
+     * ★2026-12-04（用户）：确认框刚被读到（按钮集已在）时先让它的入场动画走完，再投确认。
+     * 只给"撤退 → 确认"这三条链用；**不放 [waitDlgBtnSet] 里**，别的等待不该跟着变慢。
+     */
+    private suspend fun settleConfirmBox() = delay(CONFIRM_SETTLE_MS)
+
+    /**
+     * 直调一步 + 短轮询（**只对"节点还没出现"重试**：没找到 = 没点过，重投不会重复提交）。
+     *
+     * ★2026-12-04（用户）：`gate` 打开**同源闸门** —— 投之前由 agent 读这颗按钮的
+     *   `CustomUIButton.isEnabled`（真点击走的就是这一层；直调原先整个绕过）。
+     *   拒投时回 `blocked=true`，这里**只等不投**，绝不把它当成"点了没生效"（那会退坐标/判失败）。
+     *   刷开局内部调用默认开；MazeLoop/Navigator 的 pressNode 不受影响（它们不传 gate）。
+     */
+    private suspend fun pressStepWait(
+        nameRe: String,
+        root: String? = "dialog",
+        totalMs: Long = 2_500L,
+        gate: Boolean = true,
+    ): JSONObject? {
+        val t0 = SystemClock.elapsedRealtime()
+        var last: JSONObject? = null
+        var blockedSaid = false
+        var tries = 0
+        while (true) {
+            tries++
+            last = AgentApi.pressNode(nameRe, root, probe = false, timeoutMs = 6_000L, gate = gate)
+            if (last?.optBoolean("ok") == true) return pressDiag(nameRe, t0, tries, last)
+            if (last?.optBoolean("blocked") == true) {
+                if (!blockedSaid) {
+                    blockedSaid = true
+                    AppState.addLog("局内刷开局：$nameRe 暂不可点（${last.optString("err")}）→ 等它开，不投")
+                }
+                if (SystemClock.elapsedRealtime() - t0 >= totalMs) return pressDiag(nameRe, t0, tries, last)
+                delay(POLL_MS)
+                continue
+            }
+            val err = last?.optString("err").orEmpty()
+            val retryable = err.contains("没找到匹配节点") || err.contains("未激活") || err.contains("不在屏内")
+            if (!retryable) return pressDiag(nameRe, t0, tries, last)
+            if (SystemClock.elapsedRealtime() - t0 >= totalMs) return pressDiag(nameRe, t0, tries, last)
+            delay(POLL_MS)
+        }
+    }
+
+    /** ★2026-12-04：直调耗时诊断（≥300ms 才打）——用来分辨"等游戏"还是"我们找得慢"。 */
+    private fun pressDiag(nameRe: String, t0: Long, tries: Int, r: JSONObject?): JSONObject? {
+        val el = SystemClock.elapsedRealtime() - t0
+        if (el >= 300L) {
+            AppState.addLog(
+                "[diag] 直调 $nameRe：${el}ms（${tries} 次尝试 ｜ok=${r?.optBoolean("ok")} " +
+                    "err=${r?.optString("err").orEmpty()}）",
+            )
+        }
+        return r
     }
 
     /** 确认页：难度对不对；不对就开「难度变更」→ 选行 → 变更。 */
@@ -1354,6 +1827,7 @@ bossQuestByArea = j.bossQuestByArea,
         //   既能吃掉弹窗串，也能吞掉过渡帧；**只在真的要撤退时走这里**，不影响平时的移动节奏。
         val deadline = SystemClock.elapsedRealtime() + 30_000L
         var round = 0
+        hudRetirePressed = false          // ★一次撤退尝试内「撤退」只直调一次（2026-12-03）
         while (SystemClock.elapsedRealtime() < deadline) {
             // ★2026-11-10：切屏闸门要放在长循环**每轮开头**。这个循环最长空转 30s，
             //   里面全是"等 800ms 重判"，没有它的话切了屏也会一直转到超时（雷电 9 实测）。
@@ -1379,8 +1853,18 @@ bossQuestByArea = j.bossQuestByArea,
                     delay(800)
                 }
                 Scene.CHARA_PANEL -> {
-                    if (!dismissCharaPanel(input)) {
-                        AppState.addLog("[!] 撤退：选人面板没让开（第 $round 次）→ 等 800ms 重判")
+                    // ★★2026-12-03（用户）：**就地撤退** —— 面板上没撤退，但地图 HUD 那颗可以直调
+                    //   （不看盖层）。先试它：命中就省掉「收面板→回地图→找撤退」三步。
+                    //   只有"压根没投出去"（HUD 直调 ok=false）才回退旧链，避免两套链把状态搅乱。
+                    if (retreatFromCharaPage()) return true
+                    if (!hudRetirePressed) {
+                        if (!dismissCharaPanel(input)) {
+                            AppState.addLog("[!] 撤退：选人面板没让开（第 $round 次）→ 等 800ms 重判")
+                            delay(800)
+                        }
+                    } else {
+                        // HUD 撤退已投出但确认窗没走通 ⇒ 不再收面板/不再补投，等下一轮重判（可能已回到 259）
+                        AppState.addLog("[!] 撤退：选人页已投 HUD 撤退但没走通（第 $round 次）→ 等 800ms 重判，不重投")
                         delay(800)
                     }
                 }
@@ -1403,8 +1887,87 @@ bossQuestByArea = j.bossQuestByArea,
         return false
     }
 
+    /**
+     * ★★2026-12-03（用户）：**选人面板就地撤退** —— 撤退不需要「看见」那颗按钮。
+     *
+     * 面板（`DialogCommonFullSize`）自己只有 地图/角色/迷宫遗物/去邀请 四颗字段按钮（agent
+     * `labCharaPageQuick` 的 +0x90/+0x98/+0xA0/+0xA8），**没有撤退**；撤退是地图 HUD 上那颗
+     * `PartsLabyrinthMapInformation.onClickRetireButton`。直调走游戏内部调用、不过输入系统，
+     * **不受盖层影响**（2026-11-20 实测：战斗预览页开着时同一条链照样闭环）。
+     *
+     * 链：直调 HUD 撤退（本轮只投一次）→ 等两键确认窗（按钮集 `TwoButtonLeft/Right` 齐才投）
+     * → 直调确认（只投一次）→ 等 259。
+     * 任何一环不对 ⇒ false，由 [retreat] 决定回退旧链/重判；**同一颗按钮绝不重投**。
+     */
+    private suspend fun retreatFromCharaPage(): Boolean {
+        if (!hudRetirePressed) {
+            val r = runCatching { AgentApi.labMapRetireBtn(2_500L) }.getOrNull()
+            if (r?.optBoolean("ok") != true) {
+                AppState.addLog("局内刷开局：选人页就地撤退·HUD 撤退直调没成（${r?.optString("err") ?: "无响应"}）→ 回退旧链")
+                return false
+            }
+            hudRetirePressed = true
+            AppState.addLog("局内刷开局：选人页就地撤退·已直调 HUD 撤退（ex=${r.optString("ex").ifBlank { "-" }}）")
+        } else {
+            AppState.addLog("局内刷开局：选人页就地撤退·HUD 撤退本轮已投过 → 只等确认窗，不重投")
+        }
+        if (waitDlgBtnSet(CONFIRM_2, 4_000L) == null) {
+            AppState.addLog("局内刷开局：选人页就地撤退·没等到两键确认窗（${pageSig()}）→ 回退旧链")
+            return false
+        }
+        settleConfirmBox()                  // ★让确认框弹完再点（200ms，用户 2026-12-04）
+        val c = pressStepWait("^TwoButtonRight$")
+        if (c?.optBoolean("ok") != true) {
+            AppState.addLog("局内刷开局：选人页就地撤退·确认直调没成（${c?.optString("err") ?: "无响应"}）→ 回退旧链")
+            return false
+        }
+        AppState.addLog("局内刷开局：选人页就地撤退·已点「确认」（直调 TwoButtonRight）")
+        val t0 = SystemClock.elapsedRealtime()
+        while (SystemClock.elapsedRealtime() - t0 < 12_000L) {
+            if (Navigator.currentViewId() == Navigator.TARGET_VIEW) {
+                AppState.addLog("局内刷开局：已撤退回到黎明界 top")
+                return true
+            }
+            delay(POLL_MS)
+        }
+        AppState.addLog("局内刷开局：选人页就地撤退·确认后 12s 没回 259（${pageSig()}）→ 回退旧链")
+        return false
+    }
+
     /** 【地图页主链】点「撤退」→ 断言确认框 → 点确认 → 断言回到 259。 */
     private suspend fun retreatFromMap(input: InputBackend): Boolean {
+        // ★★2026-12-03（用户 #7）：与失败页/选人页**同一条直调撤退链**（HUD 撤退 → 两键确认 → 259），
+        //   不再靠坐标找那颗按钮。只有"压根没投出去"才退坐标链。
+        if (!hudRetirePressed) {
+            val r = runCatching { AgentApi.labMapRetireBtn(2_500L) }.getOrNull()
+            if (r?.optBoolean("ok") == true) {
+                hudRetirePressed = true
+                AppState.addLog("局内刷开局：点「撤退」（直调 labMapRetireBtn ｜ex=${r.optString("ex").ifBlank { "-" }}）")
+            } else {
+                AppState.addLog("局内刷开局：HUD 撤退直调没成（${r?.optString("err") ?: "无响应"}）→ 退坐标")
+            }
+        }
+        if (hudRetirePressed) {
+            if (waitDlgBtnSet(CONFIRM_2, 5_000L) != null) {
+                settleConfirmBox()          // ★让确认框弹完再点（200ms，用户 2026-12-04）
+                val c = pressStepWait("^TwoButtonRight$")
+                AppState.addLog(
+                    if (c?.optBoolean("ok") == true) "局内刷开局：点「确认」（直调 TwoButtonRight）"
+                    else "[!] 局内刷开局：确认直调没成（${c?.optString("err") ?: "无响应"}）→ 继续等 259",
+                )
+            }
+            if (awaitUntil(12_000L) { Navigator.currentViewId() == Navigator.TARGET_VIEW }) {
+                AppState.addLog("局内刷开局：已撤退回到黎明界 top")
+                return true
+            }
+            AppState.addLog("[✗] 撤退：直调撤退后 12s 没回 259（${pageSig()}）")
+            return false
+        }
+        return retreatFromMapByTap(input)
+    }
+
+    /** 旧坐标链（HUD 直调压根没投出去时兜底）。 */
+    private suspend fun retreatFromMapByTap(input: InputBackend): Boolean {
         val e = findBtn("LabyrinthRetireButton", FIND_MS)
         if (e == null) {
             AppState.addLog("[✗] 撤退③：找不到「撤退」按钮（view=${Navigator.currentViewId()}）")
@@ -1804,14 +2367,6 @@ bossQuestByArea = j.bossQuestByArea,
         return "$v|$t"
     }
 
-    private fun firstMatch(arr: JSONArray?, pred: (JSONObject) -> Boolean): JSONObject? {
-        if (arr == null) return null
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            if (pred(o)) return o
-        }
-        return null
-    }
 
     /** `findList` 的结果按屏幕横坐标升序（左→右）；DFS 顺序不可靠（实测从右往左）。 */
     private fun sortedByX(arr: JSONArray?): List<JSONObject> {

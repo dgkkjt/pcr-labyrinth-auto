@@ -160,7 +160,7 @@ fun AccountsCard(
             // ───────────────── 第一层：单选已有账号（只有这一层） ─────────────────
             if (list.isEmpty()) {
                 Text(
-                    "还没有账号：点下面「新建账号」。B 服填账密；渠道服先点「编辑」再抓 uid / access_key。",
+                    "还没有账号：点下面「新建账号」先建一条（记得选服务器）。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -199,6 +199,14 @@ fun AccountsCard(
                 editId = a.id          // 新建后直接进第二层，省一次点击
                 onSelected(a)
             }) { Text("＋ 新建账号") }
+
+            // ★2026-12-04 用户："局内刷开局可以不填账密，但要选服务器" —— 这句放在第一层（默认就看得见），
+            //   免得用户以为没有账密就没法用。
+            Text(
+                "局内刷开局只用得上「服务器」，账密可以空着；接口刷开局才需要账密（渠道服点「抓取」）。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
             // ───────────────── 第二层：选中那条账号的详情 ─────────────────
             if (editing != null) {
@@ -377,6 +385,13 @@ private fun AccountEditor(
             }
         }
     }
+    // ★2026-12-04 用户："局内刷开局可以不填账密，但要选服务器" —— 凭证输入区这里再说一遍，
+    //   因为用户翻到这一层时最容易以为"不填就不能用"。
+    Text(
+        "下面的凭证只给「接口」刷开局用；「局内」刷开局可以空着，选对服务器就行。",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
     if (serverMenu) {
         val density = LocalDensity.current
         val marginPx = with(density) { 6.dp.roundToPx() }
@@ -605,8 +620,11 @@ private fun AccountEditor(
     )
     if (!account.ready) {
         Text(
-            if (account.isChannel) "还没抓到 uid / access_key —— 这个账号暂时不能用来刷开局。"
-            else "账号或密码没填完 —— 刷开局前补齐。",
+            if (account.isChannel) {
+                "还没抓到 uid / access_key —— 「接口」刷开局用不了；「局内」刷开局不需要这些凭证。"
+            } else {
+                "账号或密码没填完 —— 「接口」刷开局前要补齐；「局内」刷开局不需要账密。"
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error,
         )
