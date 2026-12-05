@@ -630,6 +630,19 @@ object AgentApi {
     suspend fun labCharaPageQuick(): JSONObject? = obj("labCharaPageQuick", timeoutMs = T_SLOW)
 
     /**
+     * ★★2026-12-05（用户："应该准确识别初始选角色的页面"）：**正识别**开局选角色页。
+     *
+     * 判据只有一个：**最上层那个对话框**的子树里有没有 `PartsDialogLabyrinthTicketAcquireCharacter`
+     * （这页独有的零件）。agent 侧一次 `GetComponentInChildren`，实测热态 5~6ms、首次 ~40ms（含类查找）；只读，不点任何东西。
+     *
+     * 替代原来"状态=1 且顶框不是 Selection/Failed 就当成这页"的**减法**：减法会把门票结果页、
+     * 被报成 1 的失败页、战斗中压着的框一起误认成选角色页。
+     *
+     * @return `{ok, top, node, ms, err}`；`ok=false` 就是"现在不是这页"（`err=not-chara-page`）。
+     */
+    suspend fun labCharaPageProbe(): JSONObject? = obj("labCharaPageProbe", timeoutMs = T_FAST)
+
+    /**
      * ★★2026-11-20（用户）：**开局选角色页直调**（不投坐标）。
      * - `kind="pick"` + [uid]：选/取消一张卡（`onClickUnitIconCallback(IUnitIcon)`）
      * - `kind="decide"`：点「去邀请」（`onClickDecideButton()`，先探 `isEnableDecideButton`）
@@ -846,6 +859,23 @@ object AgentApi {
      */
     suspend fun labSelState(timeoutMs: Long = T_FAST): JSONObject? =
         obj("labSelState", timeoutMs = timeoutMs)
+
+    /**
+     * ★★2026-12-05（用户"卡片出场提速"）：三选一 / 事件 n 选 1 页**出场动画提速**。
+     *
+     * 只写两个内存位置、不点任何东西（实测 ~10ms）：
+     *   ① 壳 + 每张卡的 `Animator.speed` 设大 —— `in`/`choice` 剪辑瞬间播完；
+     *      动画事件照常触发（**不能**用 `Play(name,0,0.99)` 跳帧，会跳过 animation event ⇒ 状态机断）；
+     *   ② `LabyrinthDefineData.EventSelectPartsInDelayTime(+0x28)` 写 0 ⇒ 三张卡不再依次出场。
+     *
+     * 覆盖 `DialogLabyrinthSelection`（遗物/门票/角色三选一）与 `DialogLabyrinthEvent`（事件 n 选 1）。
+     * 返回 `{ok, top, shell, cards, speeds[], ie[], execChoice, delay, delayAfter, err, ms}`：
+     *   · `speeds` = 每个被改的 Animator 改之前的 speed（`?` = 读不到）
+     *   · `ie` = 每张卡 `animationIE` 指针是否非空（1 = 出场动画还在跑，**只做诊断**）
+     */
+    suspend fun labSelSpeedup(speed: Double = 50.0, timeoutMs: Long = T_FAST): JSONObject? =
+        obj("labSelSpeedup", listOf<Any?>(speed), timeoutMs)
+
 
     /**
      * ★公会选择页（263）卡列表**轻读**（2026-11-09 定型）：字段直取，真机实测 **9ms**。

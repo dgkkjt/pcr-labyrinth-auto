@@ -1051,6 +1051,24 @@ object MazeLoop {
             //     ② 门票结果页(状态=1 但顶框是 DialogCommonBig) 反被当成"自己的页" ⇒ 白名单被跳过 ⇒ 卡死。
             //   改完后 ①节流省掉 4/5 的扫描，②这类"结果/确认页"会正常走白名单点掉。
             val rounds = bump(pageRounds, tag)
+            // ★★2026-12-05（用户："应该准确识别初始选角色的页面，并去掉全树扫描"）：
+            //   **正识别**这一页，不再用"状态=1 且顶框不是 Selection/Failed 就当它是"的减法。
+            //   判据 = agent `labCharaPageProbe`：**最上层那个对话框**的子树里有没有
+            //   `PartsDialogLabyrinthTicketAcquireCharacter`（这页独有的零件；实测热态 5~6ms、只读）。
+            //   ★减法为什么不行：门票结果页 / 被报成 1 的失败页 / 战斗中压的框都会被误认成它；
+            //     而且这页顶框是 `DialogCommonFullSize(Clone)`，名字像通用弹窗壳 ⇒ 被 [topIsPopupShell]
+            //     判一次就把 own-page 快路打回去 ⇒ 每轮白跑 `dialog()` 整树扫描（实测 579ms + 558ms/页）。
+            //   ★只在"可能是它"的时候问（状态=1 + 顶框 DialogCommon*），别的页一次 RPC 都不花；
+            //     真弹窗压在上面时探针返回 false（只查最上层那一框）⇒ 通用弹窗段照常处理。
+            val charaPickPage = if (stt == 1 && top.startsWith("DialogCommon") && now >= sceneHoldUntil) {
+                runCatching { AgentApi.labCharaPageProbe() }.getOrNull()?.optBoolean("ok") == true
+            } else {
+                false
+            }
+            if (charaPickPage && tries.getOrPut("$tag|charaSaid", { 0 }) == 0) {
+                tries["$tag|charaSaid"] = 1
+                AppState.addLog("[识别] 初始选角色页（零件在）→ 本页跳过整树弹窗扫描")
+            }
             // ★预览页(DialogQuestDetail) / 失败页(DialogQuestFailed) 也是 `handleBattleNode` 自己驱动的页：
             //   不纳入 ownPage 的话，预览页**每轮都白做一次** `dialog()`（全树遍历，注释另处实测 ≈900ms），
             //   而它发生在分派之前 ⇒ "预览页出现 → 点挑战"被硬拖慢近 1s（2026-10-16 用户反馈"点挑战还是有点慢"）。
@@ -1063,18 +1081,20 @@ object MazeLoop {
                 //   （实测：进店 0.4s 后又点一次 ⇒ 重复进店 ⇒ 205 回标题）。
                 PAGE_SHOP in top ||
                 // ★★2026-11-20（用户："初始角色一个个点 / 选角后等很久"）：**开局选角色页**同样漏了。
-                //   它的 pageTop 是 `DialogCommonFullSize`（跟 EX 页同壳，不能按名字认），只能按状态认：
-                //   statusType==1 的三种脸里，扣掉"战后选人"(Selection) 和"失败页"(QuestFailed) 剩下的
-                //   就是**初始编成页**。不排除 ⇒ 每轮白烧 `dialog()`575ms + `findTextIn`575ms ≈1.15s，
-                //   3 个角色被拆成 2s 才点完（实测 15:56:23.4→25.5）。
-                (stt == 1 && PAGE_LAB_SELECTION !in top && PAGE_QUEST_FAILED !in top)
+                //   它的 pageTop 是 `DialogCommonFullSize`（跟 EX 页同壳，不能按名字认）。
+                //   ★★2026-12-05 改法：[charaPickPage] 用零件做**正识别**（不再按状态做减法）——
+                //   减法会把状态=1 的其它页也算成它，且顶框名字像通用弹窗壳 ⇒ 下面 [topIsPopupShell]
+                //   又把快路打回去（每轮白烧 `dialog()`575ms + `findTextIn`575ms ≈1.15s，3 个角色被拆成 2s）。
+                charaPickPage
             // ★own page 上只有"**真的弹窗壳**压上来"才查通用弹窗（2026-10-17 用户："弹窗检查在编队页
             //   1.5~1.9s，这个是必要的还是多余的？"——**答：多余**）：编队/选人/预览/失败页本身就是
             //   一个对话框，`dialog()` 走一遍 DialogArea 子树实测 1.5~1.9s（别处才 500ms），
             //   而这页的弹窗各有自己的 handler（特别装备、结果页）⇒ 平时查它是白烧。
             //   判据：顶框是 `DialogCommon*`（但**不是** `DialogCommonPartyEdit` 这个 own page 自己）
             //   或 `DialogBackKeyCapture`（通用弹窗的外壳）⇒ 才查；否则本轮跳过（仍有 `idle` 兜底）。
-            val topIsPopupShell = (top.startsWith("DialogCommon") && PAGE_PARTY_EDIT !in top) ||
+            // ★[charaPickPage] 例外：那是**正识别过的**选角色页（零件在 ⇒ 这个 DialogCommon* 就是页面本体，
+            //   不是压在上面的弹窗）⇒ 不跑 `dialog()`。
+            val topIsPopupShell = (top.startsWith("DialogCommon") && PAGE_PARTY_EDIT !in top && !charaPickPage) ||
                 top.startsWith("DialogBackKeyCapture")
             val ownSkip = ownPage && !topIsPopupShell
             // ★★战斗中**整段跳过**通用弹窗（2026-10-17 事故，PC 6413 的规矩"战斗视图在上一步就分流掉了，
@@ -1708,6 +1728,10 @@ object MazeLoop {
      *  切换后等这一会儿再干活，把"我们自己把游戏搞死"这条路掐掉 ✓（点按钮不在此限 ✓）。 */
     private const val SCENE_HOLD_MS = 2_000L
 
+    /** ★★cs156（2026-12-05）：地图「前进」走路动画时长（秒），写 `LabyrinthDefineData.MoveAnimationParam.AnimationTime`。
+     *  实测原值 0.55s 左右（每步 433ms 里的大头）。**不能写 0**：`moveTime/moveTimeMax` 归一化会除零 ⇒ 角色位置 NaN。 */
+    private const val MOVE_ANIM_TIME_S = 0.05
+
     /** 结果已定后"窄档连续未命中"的次数（到 [BATTLE_WIDE_AFTER_MISS] 才给一次全树） */
     private var battleWideMiss = 0
 
@@ -1729,6 +1753,9 @@ object MazeLoop {
     private var battleFailSaid = false
     /** ★2026-11-19：本场"失败页显示「下一步」"的日志只打一次 */
     private var failNextSaid = false
+
+    /** ★cs159：`labSelDelayZero` 的日志上限（只用于取证"到底写的是哪个 DefineData"，写本身照旧每次都做） */
+    private var selPreLogN = 0
 
     /** ★本**局**已抓过几次战斗结算页的对象字段（每场一次、每局最多 [BATTLE_DUMP_MAX] 次，见 [dumpBattleResult]） */
     private var battleDumps = 0
@@ -1804,6 +1831,12 @@ object MazeLoop {
     /** ★奖励页定向兜底：同一现场最多点几次屏幕中央（一般 1~2 屏奖励，够了）。
      *  ★2026-11-14（用户）：2 → 4 —— 这页点中心只是推进，多点几下无害。 */
     private const val REWARD_CENTER_MAX = 4
+
+    /** ★2026-12-05：选卡页出场提速在**前几轮**反复补（卡是 Setup 里逐个建出来的，见 [accelSelPage]） */
+    private const val SEL_ACCEL_ROUNDS = 4
+
+    /** ★2026-12-05：选卡页壳/卡的 `Animator.speed`（`in`/`choice` 剪辑瞬间播完；要慢一点就调小） */
+    private const val SEL_ACCEL_SPEED = 50.0
 
     /** ★结算尾段「壳内 Animator 加速」的目标壳类（每个**新顶框类**只设一次；见主循环加速块注释）。
      *  ⚠2026-12-05：原 cs128 `probeShell` 探针已删，只剩这两个真的会被 `labSpeedupAnim` 压速的壳。 */
@@ -2850,6 +2883,7 @@ object MazeLoop {
             return
         }
         val n = bump(tries, tag)
+        accelSelPage(tag, tries, "事件")
         // ★★2026-11-08 定案：**首选 `labEvent`**（字段读，实测首读 143ms、之后 2~3ms 有实例缓存）。
         //   它一次给全三样东西，比"多调几个接口 + 遍历 UI 树"强得多：
         //     ① `eventId`（`DialogLabyrinthEvent+0x170`，**真实值**；`labStatus` 里那个字段实测恒 0）；
@@ -4957,6 +4991,38 @@ object MazeLoop {
     }
 
     /**
+     * ★★2026-12-05（用户"三选一/n选一卡片出场提速"）：选卡页一出现就把**出场动画**压掉 ——
+     * 壳 + 每张卡 `Animator.speed` 设大、卡与卡之间的间隔（`EventSelectPartsInDelayTime`）置 0。
+     *
+     * 为什么头几轮要反复补：卡是游戏在 `Setup` 里**逐个建出来**的，页面刚弹出的那一拍可能
+     * 一张都还没有（`cards=0`）⇒ 前 [SEL_ACCEL_ROUNDS] 轮每轮补一次（一次 ~10ms、幂等、
+     * 对已经在跑的 `in` 也生效）。日志只在"真的改到东西"时打一条，不刷屏。
+     */
+    private suspend fun accelSelPage(tag: String, tries: MutableMap<String, Int>, kind: String) {
+        val n = tries.getOrPut("$tag|acc", { 0 })
+        if (n >= SEL_ACCEL_ROUNDS) return
+        tries["$tag|acc"] = n + 1
+        val r = runCatching { AgentApi.labSelSpeedup(SEL_ACCEL_SPEED) }.getOrNull()
+        if (tries.getOrPut("$tag|accLog", { 0 }) != 0) return
+        // 第一轮常常只改到壳（卡还没建好）⇒ 等"改到卡"再记；到最后一轮还没改到任何东西也记一条（说明 RPC/结构不对）
+        val cards = r?.optInt("cards") ?: 0
+        val shell = r?.optInt("shell") ?: 0
+        val last = n + 1 >= SEL_ACCEL_ROUNDS
+        if (cards <= 0 && shell <= 0 && !last) return
+        tries["$tag|accLog"] = 1
+        AppState.addLog(
+            if (r == null || !r.optBoolean("ok")) {
+                "[加速] $kind 出场动画：RPC 失败 err=${r?.optString("err")?.take(60) ?: "无回包"}（第 ${n + 1} 轮）"
+            } else {
+                "[加速] $kind 出场动画：壳=$shell 卡=$cards" +
+                    " 原speed=${r.optJSONArray("speeds")?.toString()?.take(40)}" +
+                    " 卡间隔=${r.opt("delay")}→${r.opt("delayAfter")}" +
+                    " 动画中=${r.optJSONArray("ie")?.toString()?.take(12)}"
+            },
+        )
+    }
+
+    /**
      * "选取页" picker（pageTop=`DialogLabyrinthSelection`）—— 战后选人(SUMMON_UNIT·同为 1) 与
      * 门票(SUMMON_TICKET_CHOICE·2) **共用同一页类**，只是卡面内容不同（角色 vs 属性印记）。
      * 3 张卡里挑 1 张最好的点「决定」。
@@ -4979,6 +5045,7 @@ object MazeLoop {
         /** 上一次点击时的卡片签名：用来分辨「Boss 第二轮」（卡片变了）和「上次没点上」（卡片没变） */
         prevSig: String? = null,
     ) {
+        accelSelPage(tag, tries, kind)
         val n = bump(tries, tag)
         // ★2026-11-20（用户）：按节点类型明确两轮选人链。
         //   Boss（panelTypeName==BOSS，如 30701）：Selection(第一轮) → Selection(第二轮) → Middle。
@@ -5793,6 +5860,26 @@ object MazeLoop {
                 "[移动] 投递 目标=$nk（出发=$curB，期望页面=" +
                     (if (targetPages.isEmpty()) "任意" else targetPages.joinToString("/")) + "）",
             )
+            // ★★cs156（2026-12-05 用户："地图前进的动画可以加速吗"）：前进走路提速 ——
+            //   写 `LabyrinthDefineData.MoveAnimationParam.AnimationTime`（秒，**不要 0**，会除零 NaN）。
+            //   这是 `MoveUnitSpineCoroutine` 真正用的时长参数，不是 Animator；幂等（已 ≤0.05 只读不写）。
+            //   每步投递前补一次 ⇒ 换局/重建 DefineData 后自动重写；日志只在真写了时打一行。
+            runCatching {
+                val mv = AgentApi.obj("labMapMoveSpeed", listOf<Any?>(MOVE_ANIM_TIME_S), timeoutMs = 3_000L)
+                if (mv != null && mv.optBoolean("wrote")) {
+                    AppState.addLog("… 前进动画加速 → ${mv.opt("after")}s（原 ${mv.opt("before")}s，via=${mv.opt("via")}）")
+                }
+            }
+            // ★★cs157：选卡页（门票/遗物/事件）在**页面创建之前**把卡间隔清零 —— 事后写只能压入场动画，
+            //   卡还是"信号灯"式依次亮（间隔已在 Setup 时排进协程）。战斗节点的战后选人由结算页那边预清。
+            if (bt == 4 || bt == 6 || bt == 5) {
+                runCatching {
+                    val z = AgentApi.obj("labSelDelayZero", emptyList<Any?>(), timeoutMs = 3_000L)
+                    if (z != null && z.optBoolean("wrote")) {
+                        AppState.addLog("… 选卡间隔预清 → ${z.opt("after")}s（原 ${z.opt("before")}s，via=${z.opt("via")}）")
+                    }
+                }
+            }
             val nkx = t.optInt("x")
             val nky = t.optInt("y")
             // ① 点节点：直调优先（失败才退坐标），**expect = 确认框**
@@ -5932,6 +6019,7 @@ object MazeLoop {
      * 故在**打到 3 区 Boss 之前**就领遗物、且 3 区恰是毒液时，special 会判 false（仅影响守备·持续回复的优先级）。
      */
     private suspend fun handleRelicChoice(input: InputBackend, st: JSONObject, tag: String, tries: MutableMap<String, Int>): Boolean {
+        accelSelPage(tag, tries, "遗物")
         val rn = bump(tries, tag)   // 本页轮数（换页清零）：rn>=2 = 上一轮没点成（多为卡片未落位/动画中）
         // ★★同一轮内**多读几次**（2026-10-17 用户："门票/遗物首读空同样多读几次，不要立刻放弃。
         //   切换状态可能有个过程"）：实测遗物首读 `cards=0` 连打 3 行（11:58:44~45）、门票 4 次 ——
@@ -9369,6 +9457,18 @@ object MazeLoop {
         wantWin: Boolean,
         what: String,
     ): TapCheck.PressOut? {
+        // ★★cs157（2026-12-05 用户反馈："战后三选一有时候三张卡还是先后出现，像连续亮起的信号灯"）：
+        //   卡与卡的出场间隔（`LabyrinthDefineData+0x28`）是在**页面 Setup 时**就被排进协程的
+        //   （实测：战后选人页我们每次读到都已经是 0.1s，事后写 0 只来得及压入场动画）。
+        //   ⇒ 在这一页还没被创建时就投清零。**每次投递前都补一次**（越接近页面创建越好；
+        //   cs158 实测：地图视图上的 DefineData 指针换局后会变旧 ⇒ 现在优先走单例 Instance）。
+        runCatching {
+            val z = AgentApi.obj("labSelDelayZero", emptyList<Any?>(), timeoutMs = 3_000L)
+            if (z != null && z.optString("err").isEmpty() && selPreLogN < 12) {
+                selPreLogN++
+                AppState.addLog("… 选卡间隔预清 → ${z.opt("via")}（wrote=${z.optBoolean("wrote")}）")
+            }
+        }
         val pr = runCatching { AgentApi.battleResultPress() }.getOrNull()
         val out = TapCheck.outcome(pr)
         // ★`pressTwoPhase` 返回轮询后的最终结果（ok/kind/via/err），没有 queued
