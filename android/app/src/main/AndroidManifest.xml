@@ -41,6 +41,8 @@
         <package android:name="com.bilibili.priconne.m4399" />
         <!-- MuMu 渠道服 -->
         <package android:name="com.bilibili.priconne.yofun.mumu" />
+        <!-- 新当乐（迁移服） -->
+        <package android:name="com.bilibili.uo.pcr" />
         <!-- 应用宝 -->
         <package android:name="com.tencent.tmgp.bilibili.priconne" />
     </queries>

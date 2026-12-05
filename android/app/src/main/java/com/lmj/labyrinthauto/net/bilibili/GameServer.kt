@@ -30,6 +30,7 @@ enum class GameServer(
     CN_ALIGAMES("cn-aligames", "九游渠道服", "com.bilibili.priconne.aligames", isChannelServer = true),
     CN_4399("cn-4399", "4399 渠道服", "com.bilibili.priconne.m4399", isChannelServer = true),
     CN_MUMU("cn-mumu", "MuMu 渠道服", "com.bilibili.priconne.yofun.mumu", isChannelServer = true),
+    CN_UO("cn-uo", "新当乐（迁移服）", "com.bilibili.uo.pcr", isChannelServer = true),
     // 应用宝渠道包不沿用 com.bilibili.priconne.* 命名，运营方同为上海幻电。
     // ★2026-11-28（用户要求）：应用宝服**在服务器选项里不可选**（下拉不显示），存量账号仍可用。
     CN_TENCENT(
