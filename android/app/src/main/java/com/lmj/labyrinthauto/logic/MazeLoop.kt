@@ -326,6 +326,7 @@ object MazeLoop {
         lastScore = emptyMap()
         lastRewards = emptyList()
         failStrategy = RerollSettings.loadFailStrategy(ctx.applicationContext)
+        exEquipAuto = RerollSettings.loadExEquipAuto(ctx.applicationContext)  // ★IL0I6A：每局读一次
         retreatRequested = false
         runEndRequested = false              // ★凹分「停止运行」：本局信号从头记（服务层在 run 返回后读）
         manualTeamNodes.clear()
@@ -575,6 +576,9 @@ object MazeLoop {
         var nullReads = 0
         var hbAt = 0L
         var resultDone = false          // 过了结算页（P6 接上后由结算 handler 置位）
+        // ★2026-12-06（issue IKZI6G）：本局是否真的到过 5 层 Boss（50801）。
+        //   没有到过却看到 DialogLabyrinthResult ⇒ 上局失败撤退遗留的结算页，点穿但不记本局结算。
+        var sawFinalBossThisRun = false
         var stuckRestarts = 0           // ★卡死自愈：本局已重启游戏几次（只计数、不限次）
         val dumped = HashSet<String>()  // 未知状态诊断去重：按 (状态, 节点类型)，**整局不清**（PC 同款）
         val tries = HashMap<String, Int>()      // PC: _TRIES(1124)：同一界面的尝试计数（换页清零）
@@ -813,6 +817,12 @@ object MazeLoop {
             nullReads = 0
             lastStatusAt = SystemClock.elapsedRealtime()   // ★让 pollLoop 知道"主循环刚读过"
 
+            // ★IKZI6G：本局到过 5 层 Boss 就记下来（正常结算前必然经过 50801）。
+            val bidNow = (st.opt("blockId") as? Number)?.toInt()
+                ?: jStr(st, "blockId").toIntOrNull()
+                ?: -1
+            if (bidNow == NODE_BOSS_5F) sawFinalBossThisRun = true
+
             val stt = st.optInt("statusType", -1)
             val top = jStr(st, "pageTop")
             // ★悬浮窗状态（2026-10-17 用户）：每轮先刷"第几层 + 在干什么"，放在这里（tag 之后、
@@ -999,7 +1009,8 @@ object MazeLoop {
             //     ★照 PC `EXEQ_CONTAINERS`(2906)：**只有 pageTop 是这两个容器**时才可能出这三页，否则**别每轮扫**
             //       —— `labExEquipTop` 要遍历 DialogArea 子节点 + 逐个 GetComponentInChildren，很贵；
             //       在预览页/编组页上每轮空扫会把"预览页出现→点挑战"拖到 7~8s（实测 2026-10-16）。
-            if ((stt == 5 || stt == 6) && top in EXEQ_CONTAINERS && !exeqSess().exStuck) {
+            // ★IL0I6A：关掉自动穿 EX 后，主循环兜底也不接管 EX 页，让用户能手动操作。
+            if (exEquipAuto && (stt == 5 || stt == 6) && top in EXEQ_CONTAINERS && !exeqSess().exStuck) {
                 val exTop = runCatching { AgentApi.labExEquipTop() }
                     .getOrNull()?.let { jStr(it, "top") } ?: ""
                 if (exTop.isNotEmpty()) {
@@ -1269,6 +1280,21 @@ object MazeLoop {
             //   只能靠 pageTop 认 —— 不在这里拦下来，就会落进下面的"移动"分支干等
             //   （2026-10-16 实测：卡在 DialogLabyrinthResult 186s，日志只有"未找到屏内可前往节点"）。
             if (PAGE_LAB_RESULT in jStr(st, "pageTop")) {
+                // ★2026-12-06（issue IKZI6G）：撤退重跑后可能残留上一局的迷宫结算页。
+                //   本局没到过 5 层 Boss（50801）就看到它 ⇒ 只点穿，不记本局结算、不打 DONE。
+                if (!sawFinalBossThisRun && !resultDone && !labResultSeen) {
+                    if (tries.getOrPut("residualLabResult", { 0 }) == 0) {
+                        tries["residualLabResult"] = 1
+                        AppState.addLog(
+                            "⚠ 看到迷宫结算页，但本局还没到过 5 层 Boss（当前节点 $bidNow）→ " +
+                                "判为上局残留：点穿，不记本局结算",
+                        )
+                    }
+                    handleLabResult(input, tag, tries, residual = true)
+                    idle = 0
+                    delay(POLL_MS)
+                    continue
+                }
                 resultDone = true                  // 见过结算页 ⇒ 本局结束（labStatus 空掉即收工）
                 labResultSeen = true               // ★其后弹出的奖励页才允许"点屏幕中央"兜底（见 0) 段）
                 handleLabResult(input, tag, tries)
@@ -2434,7 +2460,8 @@ object MazeLoop {
     //   真机探针抓到 ③ 页共 11 项，末两项即这两个名字：…物理暴击 / 魔法暴击 / 物理防御贯穿 / 魔法防御贯穿。
     private const val EXEQ_SORT_PHYS = "物理防御贯穿"
     private const val EXEQ_SORT_MAGIC = "魔法防御贯穿"
-    private const val LAB_EXEQUIP_AUTO = true        // 是否自动走这套流程（PC LAB_EXEQUIP_AUTO）
+    // ★2026-12-06（issue IL0I6A）：从设置读取，默认 true 保持原行为；每局 run() 开头刷新一次。
+    private var exEquipAuto = true                   // 是否自动走特别装备三连页
     private const val LAB_EXEQUIP_SKIP_SAME = true   // 与上场同一套队才跳过（PC LAB_EXEQUIP_SKIP_SAME）
     private const val EXEQ_POLL_MS = 60L             // 打包流程内部的轮询间隔（签名读很轻，60ms 一探）
     private const val EXEQ_WAIT_MAX_MS = 3000L       // 等"三连页开出来"的上限（超了 ⇒ 放弃这次装备）
@@ -7144,12 +7171,12 @@ object MazeLoop {
                     sess.opened = false
                 }
             }
-            // ── ★特别装备：编队就绪后自动点开（LAB_EXEQUIP_AUTO）→ 之后**打包**走完三连页 ──
+            // ── ★特别装备：编队就绪后自动点开（exEquipAuto）→ 之后**打包**走完三连页 ──
             //   每页只点开一次（手动关掉后不再自动重开，避免来回拉扯）；
             //   优化：当前队 == 上一场同一套人 → 直接放行（装备没被动过，省掉这步）。
             //   ⚠ 只能比"相邻上一场"：中途换过队就可能把装备拆走了（PC 2026-10-13 纠正）。
             //   ★只有"真按目标编好的这一队"才走特别装备；放行的空队直接点过去（PC 同款）。
-            if (plan.done && LAB_EXEQUIP_AUTO && !sess.opened && !sess.exDone) {
+            if (plan.done && exEquipAuto && !sess.opened && !sess.exDone) {
                 val sig = plan.cur.sorted()
                 if (LAB_EXEQUIP_SKIP_SAME && exequipLastTeam1 != null && sig == exequipLastTeam1) {
                     sess.exDone = true
@@ -7203,7 +7230,7 @@ object MazeLoop {
             //   ★"放行"（[bossAdv]：这一队不编、空队点过去）**不等特别装备** —— 上面那块被 `plan.done`
             //     挡着不会点开装备，`sess.exDone` 永远是假，再等它就**互相死锁**
             //     （2026-10-16 实测：5 层 Boss 游戏里已编满 3 队 ⇒ fillOk=false ⇒ 卡在编组页不动）。
-            if (bossAdv || !LAB_EXEQUIP_AUTO || sess.exDone) {
+            if (bossAdv || !exEquipAuto || sess.exDone) {
                 val curN = plan.cur.size
                 // ★放行（Boss 超出要编的分队数）时**空队也允许点过去**（PC `_boss_adv`(3635)）：
                 //   第 2/3 队是故意不编的，而游戏本身就允许"有未编组的队伍也能挑战"。
@@ -7412,8 +7439,8 @@ object MazeLoop {
      *   → ③优先属性值 → ② → ① →（点「装备确定」）→ 编组页。
      */
     private suspend fun handleExequipPacked(input: InputBackend) {
-        if (!LAB_EXEQUIP_AUTO) {
-            AppState.addLog("    ⏸ 特别装备：LAB_EXEQUIP_AUTO=false → 不自动，等手动")
+        if (!exEquipAuto) {
+            AppState.addLog("    ⏸ 特别装备：自动穿 EX 已关闭 → 不自动装备，直接开打")
             return
         }
         val sess = exeqSess()
@@ -9155,6 +9182,8 @@ object MazeLoop {
         input: InputBackend,
         tag: String,
         tries: MutableMap<String, Int>,
+        /** ★IKZI6G：上局残留的结算页 —— 只点穿，不记分数/奖励。 */
+        residual: Boolean = false,
     ) {
         // ★★不再在开头抓 dump（2026-10-17，用户："按钮可能不会第一时间弹出来…结算页会不会有这个问题"）：
         //   原来这里每次都先抓一份对象字段（**2~7s** ✗）⇒ 第一次点击被硬拖后几秒；而偏移早已定出
@@ -9189,16 +9218,19 @@ object MazeLoop {
             val enh = t?.opt("enhance")?.toString() ?: "-"
             val coin = t?.opt("coin")?.toString() ?: "-"
             AppState.addLog(
-                "迷宫结算：总分=$score ｜ 难度=$diff ｜ 得分率=$rate" +
+                (if (residual) "上局残留结算页（不记本局）" else "迷宫结算") +
+                    "：总分=$score ｜ 难度=$diff ｜ 得分率=$rate" +
                     " ｜ 累计点=$point ｜ 强化点=$enh ｜ 迷宫币=$coin",
             )
-            lastScore = linkedMapOf(
-                "总分" to score, "难度" to diff, "得分率" to rate,
-                "累计点" to point, "强化点" to enh, "迷宫币" to coin,
-            )
+            if (!residual) {
+                lastScore = linkedMapOf(
+                    "总分" to score, "难度" to diff, "得分率" to rate,
+                    "累计点" to point, "强化点" to enh, "迷宫币" to coin,
+                )
+            }
         }
         // ★结算奖励（同一份 LTD）：结算页先试一次；还没填好就等奖励页再读
-        if (tries.getOrPut("$tag|rw", { 0 }) == 0) {
+        if (!residual && tries.getOrPut("$tag|rw", { 0 }) == 0) {
             tries["$tag|rw"] = 1
             maybeLogRewards("结算页")
         }
@@ -9248,7 +9280,7 @@ object MazeLoop {
         }
         if (wantScr == "close") {
             // ★②屏处理前：分数还没读到就先用内存补 + 截图留证（2026-10-23 / 2026-11-10，只做一次）
-            if (tries.getOrPut("$tag|shot", { 0 }) == 0) {
+            if (!residual && tries.getOrPut("$tag|shot", { 0 }) == 0) {
                 tries["$tag|shot"] = 1
                 maybeFillScoreFromLtd("关闭前")
                 // ★★2026-11-22（用户"滚分还是没加速到"）：**等分数文本稳定再截图** ——
@@ -9275,7 +9307,7 @@ object MazeLoop {
             tapAndCheck(
                 input, 0, 0, "结算②「关闭」",
                 from = setOf(PAGE_LAB_RESULT),
-                pressFn = labResultPressFn(input, tag, tries, "close", score, r),
+                pressFn = labResultPressFn(input, tag, tries, "close", score, r, residual),
                 pressMax = 1,
                 directFast = true,
                 probe = 10,
@@ -9286,7 +9318,7 @@ object MazeLoop {
             tapAndCheck(
                 input, 0, 0, "结算①「下一步」",
                 from = setOf(PAGE_LAB_RESULT),
-                pressFn = labResultPressFn(input, tag, tries, "next", score, r),
+                pressFn = labResultPressFn(input, tag, tries, "next", score, r, residual),
                 pressMax = 1,
                 directFast = true,
                 probe = 10,
@@ -9320,6 +9352,7 @@ object MazeLoop {
         scr: String,
         score: String,
         r: JSONObject,
+        residual: Boolean = false,
     ): suspend () -> TapCheck.PressOut? {
         val dirKey = "$tag|dir_$scr"
         val coordKey = "$tag|coord_$scr"
@@ -9380,12 +9413,14 @@ object MazeLoop {
                         null
                     } else {
                         val (lab, pxy) = c
-                        if (lab == "关闭") maybeFillScoreFromLtd("关闭前")
-                        if (lab == "关闭") {
+                        if (lab == "关闭" && !residual) {
+                            maybeFillScoreFromLtd("关闭前")
                             captureScoreShot(score.ifEmpty { lastScore["总分"]?.toString().orEmpty() })
                         }
                         tries["$tag|rtaps"] = (tries["$tag|rtaps"] ?: 0) + 1
-                        AppState.addLog("迷宫结算：点了「$lab」(${pxy.first},${pxy.second})")
+                        AppState.addLog(
+                            "${if (residual) "上局残留结算页" else "迷宫结算"}：点了「$lab」(${pxy.first},${pxy.second})",
+                        )
                         tap(input, pxy.first, pxy.second, "结算·$lab", learnKey = "settle|result")
                         TapCheck.PressOut.DONE
                     }

@@ -698,6 +698,18 @@ object RerollSettings {
     }
 
     /**
+     * ★2026-12-06（issue IL0I6A）：是否自动打开「特别装备」并点自动装备。
+     * 默认 true（保持原行为）；关掉后编队就绪直接开打，由用户自己决定要不要穿 EX。
+     */
+    fun loadExEquipAuto(context: Context): Boolean =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("exequipAuto", true)
+
+    fun saveExEquipAuto(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putBoolean("exequipAuto", on).apply()
+    }
+
+    /**
      * ★战后角色三选一方法（2026-11-14 用户）：true = 推理模型，false = 旧版规则。
      * ★2026-11-16（用户）：**默认改回「旧版规则」**（原来默认模型）。只动默认值，
      *   用户已经选过的（SharedPreferences 里有值）照旧。

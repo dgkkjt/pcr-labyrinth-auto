@@ -1011,6 +1011,8 @@ private fun ExEquipCard() {
 private fun OtherTab(expUnlocked: Boolean) {
     val ctx = LocalContext.current
     var autoRestore by remember { mutableStateOf(ExEquipStore.autoRestore(ctx)) }
+    // ★2026-12-06（issue IL0I6A）：自动穿 EX 开关放在「其他」页第一条，默认开启。
+    var exAuto by remember { mutableStateOf(RerollSettings.loadExEquipAuto(ctx)) }
     // ★2026-12-06（用户）：**实验**一条 —— 入口隐藏（「说明」里连点版本号 15 次解锁），全部默认关闭。
     //   `expUnlocked` 由首页层传下来（本函数没参数时 Compose 会跳过重组，读 prefs 也不会刷新）。
     var turbo by remember { mutableStateOf(RerollSettings.battleTurbo(ctx)) }
@@ -1020,6 +1022,37 @@ private fun OtherTab(expUnlocked: Boolean) {
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 64.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item {
+            Card(
+                Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SectionTitle("自动装备")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("自动特别装备（穿 EX）", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                if (exAuto) {
+                                    "编队后自动打开「特别装备」并点自动装备，再开始战斗。"
+                                } else {
+                                    "已关闭：编队后直接开始战斗，不自动穿 EX；需要时自己开特别装备。"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = exAuto,
+                            onCheckedChange = {
+                                exAuto = it
+                                RerollSettings.saveExEquipAuto(ctx, it)
+                            },
+                        )
+                    }
+                }
+            }
+        }
         item {
             Card(
                 Modifier.fillMaxWidth(),
