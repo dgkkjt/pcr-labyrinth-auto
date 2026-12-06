@@ -971,6 +971,10 @@ object MazeLoop {
                 }
             }
             // 能走到这里 ⇒ 已不在战斗视图（或失败结算已落回）→ 计时/档位复位（PC 6196~6201）
+            // ★cs164：离场**只读一次** timeScale —— 游戏已自己复位就什么都不做；没复位才兜底写 1.0
+            //   （否则 60 倍速会漏到地图/弹窗上；正常情况下这里一次都不写）。
+            // ★cs182：离场兜底 —— 连同**源头** speedUpRate 一起还原（只写 timeScale 会被游戏下一帧写回 60）
+            restoreBattleSpeed("离开战斗页", silent = true)
             resetBattleTimers()
 
             // ★★「等待接手」全局闸门（2026-11-09 用户）：等待期间用户可能自己打开 EX 三连页
@@ -1582,8 +1586,10 @@ object MazeLoop {
      */
     private const val RESULT_PRESS_MAX = 12
 
-    /** PC `MAZE_BATTLE_RESULT_GRACE`(5183)：结算就绪但没读到按钮 → 先等这么久再提醒 */
-    private const val BATTLE_RESULT_GRACE_MS = 8_000L
+    /** PC `MAZE_BATTLE_RESULT_GRACE`(5183)：结算就绪但没读到按钮 → 先等这么久再提醒
+     *  ★cs181（用户 2026-12-06）：读按钮总窗口放到 **10s**（[RESULT_PROBE_FAST_MAX] × [RESULT_LIGHT_GAP_MS]），
+     *  这条"还没读到"的提醒必须排在 10s 之后（否则会在正常等待期里误报）⇒ 8s → **12s**。 */
+    private const val BATTLE_RESULT_GRACE_MS = 12_000L
 
     /** ★结算按钮"近失"取证的间隔与次数上限（2026-10-16，用户反馈"检测到比出现在屏幕上还晚"）：
      *  结算就绪却两样都没读到时，每隔这么久把"下半屏所有按钮/标签"打一行，并报**本次探测耗时**——
@@ -1634,14 +1640,35 @@ object MazeLoop {
     private const val BATTLE_PAGE_POLL_MS = 300L
 
     /** ★认出结算页后先静置这么久再开始找按钮（2026-11-17 用户：3000ms）。
-     *  按钮实测 3.5~4.5s 才 active，先安静等 3s 避开页面切换的瞬间（状态切换+重读取叠加会崩）。 */
-    private const val RESULT_SETTLE_MS = 3000L
+     *  按钮实测 3.5~4.5s 才 active，先安静等 3s 避开页面切换的瞬间（状态切换+重读取叠加会崩）。
+     *
+     * ★cs177（用户 2026-12-06：「把结算时的固定 3000ms 去掉，因为它的时间受倍速影响，60x 下很短」）：
+     *  **改成 0 = 认出来就立刻按 [RESULT_LIGHT_GAP_MS] 200ms 一拍开始探**。
+     *  原先那 3.5~4.5s 的"按钮 active 延迟"是 4 倍速时代测的，页面入场 tween 走的是**被 timeScale 缩放**的
+     *  游戏时间；现在战斗内是 60 倍（源头 `speedUpRate=60`），同一段入场动画的墙钟时长只有原来的 ~1/15
+     *  ⇒ 死等 3s 反而是纯浪费。探针只读、未就绪就返回 null，早探不会误点。
+     */
+    private const val RESULT_SETTLE_MS = 0L
 
     /**
-     * ★静置之后"**轻量轮询**"的次数上限（2026-11-17 用户：间隔 200ms）。
+     * ★cs181（用户 2026-12-06）：**扫描一律推到"10s 还没出结果"之后**，不要一有问题就扫。
+     *
+     * 与 [RESULT_PROBE_FAST_MAX] 是一对：轻量轮询那一档（200ms × 50 = **10s**，每页命中后重新计时）
+     * 全程只走**固定路径**（agent `fixedOnly`，4~16ms）；`resultProbeN` 用满 10s 仍未命中，
+     * 才升级到第 2b 档的**壳内 active 扫描**（[BATTLE_READY_GAP_MS] 1.2s 一次）。
+     * 这样"读按钮"的总窗口就是**一共 10s**（旧版注释里的 5s 是 3000ms 静置 + 10×200ms 那个口径）。
+     *
+     * 为什么要这么摆（cs180 实测）：结算壳刚创建、按钮还没铺进去时，那六条扫描要 1.1~3.0s，
+     * 会把 agent 单通道占死（`battleResultPath 已等 2449ms` + gameFocused/viewId 超时）= "卡一下"。
+     * 固定路径未就绪只要 ~20ms，200ms 再试一次完全不心疼。
+     */
+    /* ★cs181：原来的 [RESULT_FIXED_ONLY_MS]（1.2s 窗口）已取消 —— 轻量轮询整档都 fixedOnly */
+
+    /**
+     * ★**轻量轮询**的次数上限（2026-11-17 用户：间隔 200ms）。
      *
      * ★2026-11-21（用户）：每拍现在只做**固定路径（noScan，几 ms）**，不扫树。
-     *   配额 10 → **50**（200ms × 50 ≈ 10s）⇒ "整体读取（含子树扫描）延迟到认出结算页 ~10s 后才做"，
+     *   配额 10 → **50**（200ms × 50 ≈ **10s**）⇒ "整体读取（含子树扫描）延迟到认出结算页 ~10s 后才做"，
      *   避免按钮未落位时反复白烧 1.5~2s 的重扫描（就是"胜利画面卡几秒"的元凶）。
      *   **每次命中就清零**（胜利结算有两页，第二页同样享受轻量轮询）；
      *   用完仍未命中 ⇒ 升级到**全套**探测（[BATTLE_READY_GAP_MS] 1.2s 一次，含子树扫描）继续找，绝不停。
@@ -1650,6 +1677,127 @@ object MazeLoop {
 
     /** ★轻量轮询的间隔（2026-11-17 用户：200ms） */
     private const val RESULT_LIGHT_GAP_MS = 200L
+
+    /**
+     * ★★2026-12-05（用户："速度可以设置成 60 倍试一下"）：**战斗倍速** —— 进战斗时把
+     * `UnityEngine.Time.timeScale` 写成这个值，战斗内被游戏改回就重写，结算页起停止保速。
+     *
+     * ★**游戏自己是多少**：实测（22:52:45 首场）进战斗那一刻 `timeScale` 已经是 **4.0**
+     *   —— PCR 自带「战斗速度 4 倍」，由 `BattleManager` 上的 `isSpeedMode`(2 倍) /
+     *   `isBattleSpeedQuadruple`(4 倍) 两个 bool 换算而来（见 agent `labTimeScale` 的 detail 探查）。
+     * ★2026-12-06（用户）：改成**可调 5~60**（「其他 → 实验」里的滑动条），这里只是默认值。
+     *   实际倍速在每场战斗开始时从 prefs 现读（[battleTsTarget]），改完从下一场生效。
+     */
+    private const val BATTLE_TIME_SCALE_DEFAULT = 60.0
+
+    /** ★2026-12-06：本场实际使用的目标倍速（进战斗时按「其他 → 实验」里的滑动条现读，5~60） */
+    private var battleTsTarget = BATTLE_TIME_SCALE_DEFAULT
+
+    /**
+     * ★cs166：战斗内"回读 + 被改回就重写"的间隔（保持 1000ms）。
+     *
+     * 实测（2026-12-06 cs166 探针 `labTimeProbe` + 重建 A/B，**同关卡** `normal/第1层` 对比）：
+     *   · 写 60 后头 1s 实测有效倍率 ≈ 62×（`deltaTime ≈ unscaled × timeScale`，0.008×60≈0.5）
+     *     ⇒ 60 是真生效的，**不存在 Unity `maximumDeltaTime` 上限**（先前"60=10 是被夹住"的猜测作废）；
+     *   · 战斗平均时长：10 倍 6.0s（52 场）｜60 倍+1s 补偿 3.2s（4 场）｜60 倍+250ms 补偿 3.3s（4 场）
+     *     ⇒ **60 比 10 快约 1.8×**（旧结论"一样快"是拿混合关卡的中位数比的、被 Boss/EX 稀释）；
+     *   · 补偿加密到 250ms 只把平均有效倍率从 ~18× 抬到 ~30×，**时长没变**（EX 那场反而 16.6s vs 13.9s）
+     *     ⇒ 战斗进度是**按帧推进**的（每步动作至少 1 帧，60 倍下 dt≈0.5s 已覆盖常见动作时长），
+     *     再加密只是多烧 RPC、多触发 fps 抖动。所以这里**保持 1s**（原值），别再加密。
+     */
+    private const val BATTLE_TS_REFRESH_MS = 1_000L
+
+    /**
+     * ★cs168：战斗倍速**改走 hook**（用户 2026-12-06 指定「做一下 hook 试试」）。
+     *
+     * 做法照 pcrtool `worker/js/ub_booster.js`：挂 `UnityEngine.Time.set_timeScale`，
+     * `onLeave` 里发现游戏这次写的不是目标值就**立刻补写**（不是 1s 后才补），
+     * 用 `forcing` 防重入、只在 `BattleManager.gameState==PLAY` 且入参 >0 时动手。
+     * 这样游戏每次想把值改回 4.0 都会在同一帧被压回去，空档从 ~1s 缩到 ~0。
+     * 安全阀：装 hook 失败就只有 1s 抢写兜底；结算页起翻成关；hook 本身只装一次不 detach。
+     *
+     * ★cs176 A/B（用户 2026-12-06："验证无 hook 的模式"）：**暂时关掉**。
+     * 前提变了：cs175 已证明 4.0 来自 `BattleTimeScale.speedUpRate`，写 60 后游戏自己每帧就写 60，
+     * 不再有"被改回 4.0"这回事。hook 现在只剩"压制技能/UB 缓慢演出（12~30×）"的作用，
+     * 关掉它可以少一层侵入（不动 `Time.set_timeScale`，闪退风险更低）。
+     * 对照组数据（hook 开，5 场，同会话）：整场倍率 42.0/56.5/13.1/21.6/49.3×，时长 6/5/6/6/7s。
+     */
+    private const val BATTLE_TS_HOOK = false
+
+    /**
+     * ★cs177：**纯源头模式**（用户 2026-12-06 选方案 2）—— 完全不动 `Time.timeScale`：
+     * 不写、不回读、不重写，只把 `BattleTimeScale.speedUpRate`(=60) 写上，让游戏自己每帧驱动。
+     *
+     * 依据：cs175/176 实测游戏每场要调 `set_timeScale` 100~250 次（每帧级），值都是
+     * `get_BaseTimeScale() × 缓动系数`；源头写 60 后游戏自己写的就全是 60（值分布 60/59.17/56.67…），
+     * 我们那点"1s 回读兜底"平均每场只触发 1.2 次。所以把它也关掉，验证"零侵入"能不能全速。
+     *
+     * ★cs177 实测结论：**不行，已改回 false**。同一批关卡的对照（14 场 vs 7 场）：
+     *   · 战斗段（进入战斗→认出结算）从 2.0~3.9s 变成 **4.1~7.9s**：
+     *     入场后 +1.2s 采样只有 **4.3×**（timeScale 刚被游戏推到 60）⇒ 开头那 1~2 秒仍按 4 倍跑
+     *     —— 游戏**不是每帧都写** timeScale，只在特定时机写 ⇒ 必须我们进战斗写一次。
+     *   · 结算段（认出→找到按钮）从 3.05s 变成 **4.4~4.8s**：战斗结束瞬间游戏把 timeScale 复位 1.0，
+     *     结算页只能按 1x 播（这一条同时说明"结算页 3000ms 静置受 60x 缩短"是**不成立**的）。
+     * 一句话：源头字段只是"目标值"，实际倍率仍要我们自己写一次 + 掉下来补回去。
+     */
+    private const val BATTLE_TS_SOURCE_ONLY = false
+
+    /**
+     * ★cs169：**诊断开关**（用户 2026-12-06：「hook 本来是想找出 4.0 的来源」）。
+     *
+     * 打开后：hook 里每次检测到"游戏把 timeScale 写成 4.0"就抓一次调用栈，
+     * 按调用点去重；每场结算时把新发现的调用点写进日志
+     * （`[ts-trace] 写 4.0 ← libil2cpp.so+0x… ⇐ …`，偏移直接对 `dump.cs` 的 `// RVA:`）。
+     * 只抓栈、不改行为；看完即可关掉（抓栈有开销，别长期开）。
+     */
+    private const val BATTLE_TS_TRACE = false
+
+    /**
+     * ★cs167 实验结论（2026-12-06 实机 9 场）：**这条路不通，已关闭（=0）**。
+     *
+     * 试法：进战斗后把 `BattleManager+0x164 settingBattleMaxSpeed` 从 4 写成 60，
+     * 想让游戏自己维持 60、免掉 1s 抢写。实测：
+     *   · 写入成功（`4 → 60`），整场**一直是 60**，游戏没有把它改回 4，`+0x160` 计数器恒为 0
+     *     ⇒ 这个字段只是"速度设置"的记录值，写进去留得住、也不持久化到玩家配置；
+     *   · **但游戏照样把 `timeScale` 改回 4.0**（每场 1~16 次，和没写这个字段时一样），
+     *     同关卡 `normal/第1层` 中位 3.1s vs 3.3s（=没变化）
+     *     ⇒ 游戏"写回 4.0"的逻辑**不读这个字段**（读的是别处的缓存/常量），
+     *     所以没法用它替代抢写，维持 60 仍然只能靠 [BATTLE_TS_REFRESH_MS] 的回读+重写。
+     * 保留 `labBmSpeed` RPC 作为只读诊断入口；这个开关默认 0（不做任何写）。
+     */
+    private const val BATTLE_SET_BM_SPEED = 0
+
+    /**
+     * ★cs174：**4.0 的源头**（用户 2026-12-06："用 hook 找到 4.0 的来源在哪里"）。
+     *
+     * cs173 反汇编把"写 4.0"的调用点解出来，证明 4.0 不是字面常量：
+     * `+0x49c2183 movss xmm0,[1.0] → 存栈 → call get_BaseTimeScale() → mulss xmm0,[rsp] → call set_timeScale`，
+     * 另一个写点 `BattleTimeScale.<updateSlowEffect>` 的 MoveNext 同理；hook 抓到的值分布是
+     * 1→3.99 的渐变（4 / 3.6 / 3.5 / 3.33 / 2.4 …）⇒ 游戏每帧写的是 `baseTimeScale × 缓动系数`。
+     * `get_BaseTimeScale()` 就是 `BattleTimeScale`(`BattleManager+0x4C0`) 的 `baseTimeScale`(+0x18)。
+     *
+     * ⇒ 把这个字段写成 60，游戏自己每帧就写 60，**不用再靠 hook 抢写**（这才是"从源头掐掉"）。
+     * 写在这里=进战斗的第一时间；结算时回读一次确认游戏有没有把它改回去（=0 关闭写入）。
+     *
+     * ★cs175 实测修正：**4.0 不是 base，是 `speedUpRate`(+0x2C)**。cs174 一跑就看清：
+     * `baseTimeScale` 恒为 **1.0**（写 60 写进去了、结算又被游戏改回 1.0），同时
+     * `speedUpRate=4`、`speedupFlag=1`、`isSpeedQuadruple=1`，hook 抓到的写值仍是 4/3.68/2.5/0.8
+     * （= `rate × 缓动系数`）⇒ `get_BaseTimeScale()` 在 `speedupFlag` 为真时返回 `speedUpRate`。
+     * 所以两个都写：base 兜"没加速"的情形，rate 才是真正被读的那个。
+     */
+    private const val BATTLE_SET_BASE_TS = 60.0
+
+    /** ★cs175：`BattleTimeScale.speedUpRate`(+0x2C) 的目标值 —— 实测这是 4.0 的真正来源 */
+    private const val BATTLE_SET_SPEED_RATE = 60.0
+
+    /** ★cs167 实验：本场 `settingBattleMaxSpeed` 的原值（离场/结算时写回，尽量不留痕迹） */
+    private var battleBmOrig: Int? = null
+
+    /** ★cs174：本场写入前的 `baseTimeScale`（4.0 的源头；结算时回读对比，看游戏有没有改回去） */
+    private var battleBaseTsOrig: Double? = null
+
+    /** ★cs182：本场写入前的 `speedUpRate`（游戏自带 4；收工时要改回去，否则游戏下一帧又写 60） */
+    private var battleRateOrig: Double? = null
 
     /**
      * ★结算页的**顶框类名**（2026-10-23）：`resPageKind` 认不出来时（EX / 结构变化）的兜底信号。
@@ -1753,6 +1901,63 @@ object MazeLoop {
     private var battleFailSaid = false
     /** ★2026-11-19：本场"失败页显示「下一步」"的日志只打一次 */
     private var failNextSaid = false
+
+    /** ★cs164：本场是否**正在保速**（结算页起置假，停止跟游戏抢这个值） */
+    private var battleTsSet = false
+
+    /** ★cs164：本场**我们动过 timeScale**（离场时要确认游戏有没有自己复位；每场只查一次） */
+    private var battleTsUsed = false
+
+    /** ★cs164 探针：写入时刻 / 上次只读采样时刻 / 是否已确认"倍速生效中" */
+    private var battleTsWriteAt = 0L
+    private var battleTsProbeAt = 0L
+    private var battleTsProbeN = 0
+
+    /** ★cs164：本场"倍速被游戏改回后我们又重写"的次数（日志节流 + 复位时汇报） */
+    private var battleTsFixN = 0
+
+    /** ★cs165 诊断：BattleManager 字段 dump 每次运行只做一次 */
+    private var bmDumped = false
+
+    /** ★cs166 诊断：上一次 `labTimeProbe` 的 (Time.time, realtimeSinceStartup, frameCount)，
+     *  两次采样相减即得"实测有效倍率"与"实际帧率"；每场清一次。 */
+    private var tsProbeT = Double.NaN
+    private var tsProbeRts = Double.NaN
+    private var tsProbeFc = -1
+
+    /** ★cs166：本场已打过几次"实测倍率"（只要 1 行，够看出天花板在哪） */
+    private var tsProbeLogN = 0
+
+    /** ★cs169：已打印过多少个"写 4.0 的调用点"，以及 hook 写入统计是否已打过 */
+    private var tsTraceShown = 0
+    private var tsStatShown = 0
+
+    /** ★cs171：反汇编诊断只做一次 */
+    private var tsDisShown = false
+
+    /** ★cs178：本场"已认出结算页、继续保速"的日志是否已打过（保速本身不停止） */
+    private var tsSettleLogged = false
+
+    /**
+     * ★cs171：写 `timeScale = 4.0` 的四个调用点（`方法入口 RVA to 调用点 RVA`，来自同版本 Il2CppDumper）。
+     * 来自 cs169 抓栈：
+     *   · `+0x4ad3621` `ExecActionOnStart` 的闭包 b__9(float _limitTime)
+     *   · `+0x4edaa6b` 某个 `MoveNext()`（协程）
+     *   · `+0x4ecb8a2` `StartAction(int _skillId, Skill _skill)`（技能/UB 路径）
+     *   · `+0x49c19c5` 另一个 `MoveNext()`（协程）
+     */
+    private val TS_DIS_SITES = listOf(
+        0x4ad3621L to 0x4ad37ebL,
+        0x4edaa6bL to 0x4edaef1L,
+        0x4ecb8a2L to 0x4ecbf1cL,
+        0x49c19c5L to 0x49c21a4L,
+        // ★cs175：`BattleTimeScale.get_BaseTimeScale()`（Slot 4，方法止于 0x49C1199）——
+        //   反汇编它就能看清"speedupFlag 为真时返回 speedUpRate 还是 baseTimeScale"。
+        0x49c115aL to 0x49c1199L,
+    )
+
+    /** ★cs164：复位失败后的下次重试时刻（3s 节流；否则离开战斗后每 100ms 一轮都会打一次 RPC） */
+    private var battleTsRetryAt = 0L
 
     /** ★cs159：`labSelDelayZero` 的日志上限（只用于取证"到底写的是哪个 DefineData"，写本身照旧每次都做） */
     private var selPreLogN = 0
@@ -9427,10 +9632,14 @@ object MazeLoop {
                 if (r == TapCheck.PressOut.DONE) {
                     fired += key
                     AppState.addLog("$what：直调投递（页=$key → 已记 ${fired.size} 页，此后同页不再投）")
+                    // ★cs182（用户 2026-12-06）：**第二个结算页点掉就立刻把倍速收回去**，
+                    //   否则结算完的选人/三选一还按 60x 播。
+                    if (key.startsWith("later")) restoreBattleSpeed("第二结算页已点（$key）")
                 } else if (r == TapCheck.PressOut.UNCERTAIN) {
                     // ★结果不确定 = 可能已投进这一页 ⇒ 同样记下，避免本页重投（重复 Execute 会多推一屏）
                     fired += key
                     AppState.addLog("$what：直调结果不确定（页=$key）→ 按已投记账，此后同页不再投")
+                    if (key.startsWith("later")) restoreBattleSpeed("第二结算页已投（结果不确定）", silent = true)
                 }
                 r
             }
@@ -9515,8 +9724,12 @@ object MazeLoop {
      *
      * @return (win, fail)；两者都 null = 这一刻读不到（调用方这拍不点、继续探）
      */
-    private suspend fun battleResultPick(bot: Int, allowScan: Boolean = true): Pair<JSONObject?, JSONObject?>? =
-        battleResultPathPick(bot, allowScan)
+    private suspend fun battleResultPick(
+        bot: Int,
+        allowScan: Boolean = true,
+        fixedOnly: Boolean = false,
+    ): Pair<JSONObject?, JSONObject?>? =
+        battleResultPathPick(bot, allowScan, fixedOnly)
 
     /**
      * ★★2026-11-18（用户要求提为**主路径**）：失败页「重新挑战」的**固定层级路径**读数。
@@ -9530,6 +9743,8 @@ object MazeLoop {
     private suspend fun battleResultPathPick(
         bot: Int,
         allowScan: Boolean = true,
+        /** ★cs180：true = agent 端**只走固定路径**、不进壳内扫描（认出结算页头 1.2s 用，避免 1~3s 重活堵通道） */
+        fixedOnly: Boolean = false,
     ): Pair<JSONObject?, JSONObject?>? {
         // ★2026-11-18：带上 errOut —— `obj()` 在"没连上/超时/agent 报错"时只返回 null，
         //   不传 errOut 就完全静默（这轮日志里一条"固定路径"都没有，就是被这么吞掉的）。
@@ -9537,7 +9752,13 @@ object MazeLoop {
         val r = AgentApi.obj(
             "battleResultPath",
             // ★2026-11-21：allowScan=false ⇒ noScan，agent 只走固定路径、不扫子树（快速轮询用）
-            if (allowScan) emptyList() else listOf<Any?>(true),
+            // ★cs180：第二参数 fixedOnly —— 早期窗口连 d~h 的壳内扫描也不许做
+            when {
+                !allowScan && fixedOnly -> listOf<Any?>(true, true)
+                !allowScan -> listOf<Any?>(true)
+                fixedOnly -> listOf<Any?>(null, true)
+                else -> emptyList()
+            },
             timeoutMs = AgentApi.T_SLOW,
             errOut = { callErr = it },
         )
@@ -9817,16 +10038,58 @@ object MazeLoop {
             battleWideUsed = 0                          // 全树扫描配额（每场重置）
             battleRes0 = 0L                             // ★本场"认出结算页"的起点（静置计时基准）
             resultProbeN = 0                            // 快速探测配额（每场重置）
+            tsSettleLogged = false                      // ★cs178：结算页"继续保速"的日志只打一次
             battleDeadAt = 0L                           // 本场「返回标题」弹窗判定（见 [battleTick]）
             battleDeadReadAt = 0L
             battleCoverAt = 0L
             battleDeadSaid = false
             AppState.addLog("进入战斗")
+            // ★cs164：战斗倍速 —— 一进战斗就写 `Time.timeScale`（目标见 [BATTLE_TIME_SCALE]）
+            battleTsSet = false
+            battleTsUsed = false
+            applyBattleTimeScale()
             if (nodeKey(st) !in weStartedFight) {
                 AppState.addLog("[!] 已进入战斗，但本脚本没点过「挑战」（游戏自己开的 / 上一场没结束）→ 本场不编队，只等结算")
             }
         }
         val now = SystemClock.elapsedRealtime()
+        // ★cs164 **保速**：写进去的值会被游戏自己改回 4.0（实测 22:57:09 写 10.0 → +4s 采样已是 4.0）。
+        //   1s 一次**只读回读**，发现被改回去就立刻重写目标值 —— pcrtool 用 hook 每帧做同一件事，
+        //   我们这里用 1Hz 轮询近似（读+写各 ~20ms），效果是"偶尔掉回 4 倍一小会儿"。
+        //   写之前读到 ≤0/NaN 时 JS 侧会拒写（保护游戏的暂停/冻结态）。
+        if (battleTsSet && now - battleTsProbeAt >= BATTLE_TS_REFRESH_MS) {
+            battleTsProbeAt = now
+            // ★cs177 纯源头模式：连"回读 + 重写"都不做（只留只读测速，看游戏自己有没有跑满）
+            if (!BATTLE_TS_SOURCE_ONLY) {
+                val ro = runCatching { AgentApi.labTimeScale(null) }.getOrNull()
+                val ts = (ro?.opt("after") as? Number)?.toDouble()
+                if (ts != null && ts > 0) {
+                    if (kotlin.math.abs(ts - battleTsTarget) > 0.01) {
+                        val w = runCatching { AgentApi.labTimeScale(battleTsTarget) }.getOrNull()
+                        val after = (w?.opt("after") as? Number)?.toDouble()
+                        if (w != null && w.optBoolean("ok", false)) {
+                            battleTsFixN++
+                            if (battleTsFixN <= 3 || battleTsFixN % 10 == 0) {
+                                AppState.addLog(
+                                    "    · 倍速被游戏改回 $ts → 重写 ${battleTsTarget}" +
+                                        "（第 ${battleTsFixN} 次，+${(now - battleTsWriteAt) / 1000}s）",
+                                )
+                            }
+                        }
+                    } else if (battleTsProbeN == 0) {
+                        battleTsProbeN = 1
+                        AppState.addLog("    · 倍速生效中（$ts，+${(now - battleTsWriteAt) / 1000}s）")
+                    }
+                }
+            }
+            // ★cs166 诊断：战斗内第 2 秒打一行"实测倍率 / 帧率 / 是否被 maximumDeltaTime 夹住"，
+            //   —— 这一行决定"再往上写 timeScale 有没有意义"。
+            //   注意：补偿间隔已压到 250ms，这里必须按"距写入已过 ~1.2s"触发，否则窗口太短测不准。
+            if (tsProbeLogN == 0 && now - battleTsWriteAt >= 1_200L) {
+                tsProbeLogN = 1
+                probeBattleSpeed("战斗中")
+            }
+        }
         // ★★战斗中盖着「返回标题」弹窗 = 登录态/战斗连接已经断了（2026-12-02 实证：0.7.30 在节点40301
         //   死等 4h36m，弹窗只读到 `OneButtonBlue(639,496)「返回标题」`）。真战斗和结算页**永远不会有**
         //   这颗按钮 ⇒ 命中即判定这一场已经废了，不在战斗页上乱点（战斗里从不点通用弹窗是铁律），
@@ -9881,7 +10144,8 @@ object MazeLoop {
             if (kind != null) {
                 battleRes0 = now
                 AppState.addLog(
-                    "… 认出结算页（$kind）→ 静置 ${RESULT_SETTLE_MS}ms 等按钮落位，再每 ${RESULT_LIGHT_GAP_MS}ms 探一次",
+                    "… 认出结算页（$kind）→ 每 ${RESULT_LIGHT_GAP_MS}ms 探一次（只读固定路径，" +
+                        "${RESULT_PROBE_FAST_MAX * RESULT_LIGHT_GAP_MS / 1000}s 后才允许扫描）",
                 )
                 // ★标定用（2026-11-07）：把战斗结果的**原始字段**记下来，跑一胜一负就能确定
                 //   gameState 的枚举含义，从而不再靠"等按钮出现"判胜负。只记录，不参与判断。
@@ -9900,7 +10164,7 @@ object MazeLoop {
             battleRes0 = now
             AppState.addLog(
                 "… 认出结算页（兜底：${if (resultEnable) "IsResultEnable" else "顶框类名"}｜${top.ifEmpty { "无" }}" +
-                    "）→ 静置 ${RESULT_SETTLE_MS}ms 后开始找",
+                    "）→ 立刻开始找",
             )
         }
         // ★久战兜底（见 [RESULT_TOP_FALLBACK_MS]）：认不出类名也不能干等到超时停手。
@@ -9911,6 +10175,81 @@ object MazeLoop {
             AppState.addLog(
                 "… 战斗已 ${(now - battleT0) / 1000}s、顶框=${top}（没认出结算页类名）→ 按结算处理，开始找按钮",
             )
+        }
+        // ★cs178（用户 2026-12-06 实测修正）：**认出结算页后不停止保速** —— 继续把 timeScale 压在 60。
+        //   原因（cs177 A/B 实测）：游戏在战斗结束那一刻会自己把 timeScale 复位成 **1.0**
+        //   （结算探针读到 `timeScale=1.0`），而结算页的入场 tween 是**被 timeScale 缩放**的
+        //   ⇒ 停止保速后结果页只能按 1x 播，按钮要 4.4s 才 active；保速时（最后一拍重写 60）
+        //   同一页 3.0s 就出按钮。所以"把固定 3000ms 去掉"要成立，前提是**结算页也跑 60x**。
+        //   保速改到"离开战斗视图"时由 [restoreBattleTimeScale] 收尾（只读确认/必要时兜底写 1.0）。
+        if (battleRes0 > 0L && battleTsSet && !tsSettleLogged) {
+            tsSettleLogged = true
+            AppState.addLog(
+                if (BATTLE_TS_SOURCE_ONLY)
+                    "⚡ 战斗倍速：已认出结算页（纯源头模式：全程没写过 timeScale，gameTime 到这就结束）"
+                else
+                    "⚡ 战斗倍速：已认出结算页 → **继续保速到离开战斗页**（结算页也按 ${battleTsTarget}x 播；期间被改回 $battleTsFixN 次）",
+            )
+            // ★cs168：结算起把 hook 翻成关（保速交给游戏）
+            if (BATTLE_TS_HOOK) runCatching { AgentApi.labTsHook(false) }
+            // ★cs169 诊断：把"谁在写 4.0"的新调用点打出来（只打新增的，避免每场重复）
+            if (BATTLE_TS_TRACE) {
+                val d = runCatching { AgentApi.labTsTraceDump() }.getOrNull()
+                val lines = d?.optJSONArray("lines")
+                if (lines != null && lines.length() > tsTraceShown) {
+                    AppState.addLog(
+                        "[诊断] 写 timeScale=4.0 的调用点：新增 ${lines.length() - tsTraceShown} 个" +
+                            "（累计 ${d.optInt("n")}）：",
+                    )
+                    for (i in tsTraceShown until lines.length()) AppState.addLog("    " + lines.optString(i))
+                    tsTraceShown = lines.length()
+                }
+                if (d != null && tsStatShown == 0) {
+                    tsStatShown = 1
+                    AppState.addLog(
+                        "    · 倍速写入统计：调用=${d.opt("calls")} 读不到入参=${d.opt("nullArg")}" +
+                            " 我们补写=${d.opt("ours")} 值分布=${d.opt("vals")}",
+                    )
+                }
+            }
+            // ★cs171 诊断（每次运行只做一次）：把 4 个写 4.0 的方法从入口反汇编到调用点，
+            //   看 4.0 是 `.rodata` 常量还是字段读。RVAs 来自 Il2CppDumper dump.cs（同版本）。
+            if (BATTLE_TS_TRACE && !tsDisShown) {
+                tsDisShown = true
+                for ((start, call) in TS_DIS_SITES) {
+                    val r = runCatching { AgentApi.labTsDis(start, call) }.getOrNull() ?: continue
+                    val f = r.optJSONArray("floats")
+                    val ins = r.optJSONArray("ins")
+                    val fs = if (f == null) "" else (0 until minOf(f.length(), 4)).joinToString(" ｜ ") { f.optString(it) }
+                    val isx = if (ins == null) "" else (0 until ins.length()).joinToString(" ; ") { ins.optString(it) }
+                    AppState.addLog("[诊断] 反汇编 +0x${start.toString(16)} → call: 常量＝$fs")
+                    AppState.addLog("       末尾: $isx")
+                }
+            }
+            // ★cs174/175：结算时回读源头 —— base/rate 还是 60 ⇒ 游戏没改回去（源头写法成立、可以撤掉 hook）；
+            //   变回 1/4 ⇒ 游戏中途重设过，还得在保速循环里补写。
+            if (battleTsTarget > 0) {
+                val bt = runCatching { AgentApi.labBaseTs(null, null, null) }.getOrNull()
+                val curB = (bt?.opt("before") as? Number)?.toDouble()
+                val curR = (bt?.opt("rate") as? Number)?.toDouble()
+                AppState.addLog(
+                    "    · 结算时 baseTimeScale=${curB ?: "?"} speedUpRate=${curR ?: "?"}" +
+                        "（写前 ${battleBaseTsOrig ?: "?"}｜flag=${bt?.opt("flag")} quad=${bt?.opt("quad")}）",
+                )
+            }
+            // ★cs167 实验收尾：读一眼 `settingBattleMaxSpeed` 还在不在（游戏有没有把它也改回去），然后写回原值
+            if (BATTLE_SET_BM_SPEED > 0) {
+                val now0 = runCatching { AgentApi.labBmSpeed(null) }.getOrNull()
+                val cur = (now0?.opt("before") as? Number)?.toInt()
+                val cnt = (now0?.opt("counter") as? Number)?.toInt()
+                AppState.addLog("    · 结算时 settingBattleMaxSpeed=$cur（counter=$cnt，写前 ${battleBmOrig ?: "?"}）")
+                val orig = battleBmOrig
+                if (orig != null && cur != null && cur != orig) {
+                    runCatching { AgentApi.labBmSpeed(orig.toDouble()) }
+                }
+            }
+            // ★cs166 诊断：整场实测倍率（从进战斗第一次采样算到这一刻）
+            probeBattleSpeed("整场")
         }
         // ══ 层 2：认出来 + 静置够了，才去找按钮 ══════════════════════════════════════════════
         var win: JSONObject? = null
@@ -9941,7 +10280,14 @@ object MazeLoop {
             //   1.5~2s 的重活（堵住单通道 ⇒ 胜利画面卡几秒）。
             //   ★第二页（本场已认过一次按钮 battleBtnSaid）**没有固定路径、只能靠扫描** ⇒
             //     这一页要传 allowScan=true（否则第二页永远找不到）。
-            val p = battleResultPick(bot, allowScan = battleBtnSaid)
+            //   ★cs180：固定路径 4~16ms、壳内扫描 1.1~3.0s（会把单通道占死 = "卡一下"）。
+            //   ★cs181（用户 2026-12-06）：**扫描一律推到 10s 还没出结果之后** —— 这一档（200ms×50）
+            //     全程 `fixedOnly=true` 只走固定路径；`resultProbeN` 用满才进下面 2b 档扫描。
+            val tP0 = SystemClock.elapsedRealtime()
+            val p = battleResultPick(bot, allowScan = battleBtnSaid, fixedOnly = true)
+            // ★cs180：这一发真慢了（>800ms）⇒ 下一拍往后推，别让慢调用把 200ms 的节奏挤爆单通道
+            val pCost = SystemClock.elapsedRealtime() - tP0
+            if (pCost > 800L) battleProbeAt = SystemClock.elapsedRealtime() + minOf(pCost, 2_000L)
             if (p == null) {
                 resultProbeN++
             } else {
@@ -10150,6 +10496,7 @@ object MazeLoop {
                 val k = (el / 30_000).toInt()
                 if (el >= 30_000 && k != battleSaid) {
                     battleSaid = k
+                    // ★cs164：倍速在不在由上面的"timeScale 采样"探针回答，这里不再额外读
                     AppState.addLog("战斗中…（已 ${k * 30}s）")
                 }
             }
@@ -10175,6 +10522,288 @@ object MazeLoop {
         battleDeadReadAt = 0L
         battleCoverAt = 0L
         battleDeadSaid = false
+    }
+
+    /**
+     * ★★cs164 / cs165：把 `UnityEngine.Time.timeScale` 写大 ⇒ 整场战斗（含技能演出/普攻节奏）按倍速跑。
+     *
+     * 与 pcrtool `ub_booster` 的差别：它靠 `Interceptor.attach` 挂 `BattleHeaderController.SetRestTime`
+     * **每帧**重写 timeScale；我们不挂 hook，改成 **进战斗写一次 + 战斗内 1s 一次"被改回就重写"**。
+     * 结算页起**不再写回去**（用户 2026-12-05：「这个选项只对战斗有效，自己改不改回去不重要」）——
+     * 只在离开战斗视图时**读一次**确认游戏是否已自己复位，没复位才兜底写 1.0。
+     * 失败（读不到 `Time` 类 / 方法没找到 / 回读不等于目标）只打一行日志就按原速打，绝不影响战斗流程。
+     */
+    private suspend fun applyBattleTimeScale() {
+        // ★2026-12-06（用户）：战斗加速做成**可开关的实验功能，默认关闭**。
+        //   关着 ⇒ 这里直接返回：不写 `Time.timeScale`、不写 `BattleTimeScale.speedUpRate`、
+        //   连测速探针都不打（等于这台设备上不存在这个功能）。中途改开关从下一场战斗生效。
+        val ctx0 = appCtx
+        if (ctx0 == null || !RerollSettings.battleTurbo(ctx0)) {
+            battleTsSet = false
+            battleTsUsed = false
+            return
+        }
+        // ★2026-12-06：本场倍速按「其他 → 实验」里的滑动条现读（5~60；改了从下一场生效）
+        battleTsTarget = RerollSettings.battleTurboScale(ctx0).toDouble()
+        if (BATTLE_TS_SOURCE_ONLY) {
+            // ★cs177 纯源头：**完全不碰 `Time.timeScale`**（写、回读、重写全不做）——
+            //   游戏自己每帧按 `get_BaseTimeScale()`（= `speedUpRate`）驱动，我们只改那个源头字段。
+            battleTsSet = true                     // 只为让下面的测速探针/结算日志照常跑
+            battleTsUsed = false                   // 没写过 timeScale ⇒ 离场不需要复位
+            battleTsRetryAt = 0L
+            battleTsWriteAt = SystemClock.elapsedRealtime()
+            battleTsProbeAt = battleTsWriteAt
+            battleTsProbeN = 0
+            battleTsFixN = 0
+            AppState.addLog("⚡ 战斗倍速：纯源头模式（只写 speedUpRate=${battleTsTarget}，不碰 Time.timeScale）")
+        } else {
+            val t0 = SystemClock.elapsedRealtime()
+            val r = runCatching { AgentApi.labTimeScale(battleTsTarget, detail = true) }.getOrNull()
+            val cost = SystemClock.elapsedRealtime() - t0
+            val before = (r?.opt("before") as? Number)?.toDouble()
+            val after = (r?.opt("after") as? Number)?.toDouble()
+            // ★判据用"回读值 == 目标值"：本场基线可能是游戏自带的 4 倍，只看有没有真写进去。
+            if (r == null || !r.optBoolean("ok", false) || after == null || kotlin.math.abs(after - battleTsTarget) > 0.01) {
+                val why = r?.optString("err").orEmpty().ifEmpty { if (r == null) "没连上或超时" else "回读 $after ≠ 目标" }
+                AppState.addLog("    [!] 战斗倍速写入没生效（$why，${cost}ms）→ 本场按原速打")
+                return
+            }
+            battleTsSet = true
+            battleTsUsed = true
+            battleTsRetryAt = 0L
+            battleTsWriteAt = SystemClock.elapsedRealtime()
+            battleTsProbeAt = battleTsWriteAt
+            battleTsProbeN = 0
+            battleTsFixN = 0
+            // ★来源探查（只这一发）：游戏 1/2/4 倍速 = BattleManager 上 isSpeedMode / isBattleSpeedQuadruple 两个 bool
+            val spd = (r.opt("spd") as? Number)?.toInt()
+            val quad = (r.opt("quad") as? Number)?.toInt()
+            val src = if (spd == null && quad == null) ""
+            else "；来源 spd=${spd ?: "?"} quad=${quad ?: "?"}（2 倍/4 倍开关）"
+            AppState.addLog("⚡ 战斗倍速 ×${battleTsTarget}（timeScale ${before ?: "?"} → $after，${cost}ms$src）")
+            dumpBattleManagerFields()
+            // ★cs168 hook：装上"压回目标值"的钩子（装一次；失败就继续靠下面的 1s 抢写）
+            if (BATTLE_TS_HOOK) {
+                val h = runCatching { AgentApi.labTsHook(true, battleTsTarget) }.getOrNull()
+                if (h != null && h.optBoolean("ok", false)) {
+                    val hits = h.opt("hits")
+                    AppState.addLog("    · 倍速 hook 已启用（addr=${h.optString("addr")}，上局命中 $hits）")
+                    // ★cs169：打开"抓 4.0 调用点"诊断
+                    if (BATTLE_TS_TRACE) runCatching { AgentApi.labTsTrace(true, 12) }
+                } else {
+                    AppState.addLog(
+                        "    [!] 倍速 hook 启用失败（${h?.optString("err").orEmpty().ifEmpty { "未连上或超时" }}）→ 仍靠 1s 抢写",
+                    )
+                }
+            } else {
+                AppState.addLog("    · 倍速模式：无 hook（源头写 speedUpRate=${battleTsTarget} + 1s 回读兜底）")
+            }
+        }
+        // ★cs174/175：**掐源头** —— 把 `BattleTimeScale` 的 `baseTimeScale`(+0x18) 与
+        //   `speedUpRate`(+0x2C) 都写成 60，让游戏自己每帧写 60（hook 只是保险，不再是唯一手段）。
+        battleBaseTsOrig = null
+        battleRateOrig = null
+        if (battleTsTarget > 0) {
+            val bt = runCatching { AgentApi.labBaseTs(battleTsTarget, battleTsTarget) }.getOrNull()
+            val b0 = (bt?.opt("before") as? Number)?.toDouble()
+            val b1 = (bt?.opt("after") as? Number)?.toDouble()
+            val r0 = (bt?.opt("rate") as? Number)?.toDouble()
+            val r1 = (bt?.opt("rateAfter") as? Number)?.toDouble()
+            if (bt != null && bt.optBoolean("ok", false)) {
+                battleBaseTsOrig = b0
+                battleRateOrig = r0
+                AppState.addLog(
+                    "    · 倍速源头 baseTimeScale ${b0 ?: "?"} → $b1，speedUpRate ${r0 ?: "?"} → $r1" +
+                        "（${bt.optString("btsCls")}｜flag=${bt.opt("flag")} quad=${bt.opt("quad")}）",
+                )
+            } else {
+                AppState.addLog(
+                    "    [!] 写倍速源头失败（${bt?.optString("err").orEmpty().ifEmpty { "未连上或超时" }}）→ 只靠 hook/抢写",
+                )
+            }
+        }
+        // ★cs167 实验：连 `settingBattleMaxSpeed` 一起写 —— 看游戏会不会就此自己维持 60（改回次数应归零）
+        battleBmOrig = null
+        if (BATTLE_SET_BM_SPEED > 0) {
+            val bm = runCatching { AgentApi.labBmSpeed(BATTLE_SET_BM_SPEED.toDouble()) }.getOrNull()
+            val b0 = (bm?.opt("before") as? Number)?.toInt()
+            val b1 = (bm?.opt("after") as? Number)?.toInt()
+            if (bm != null && bm.optBoolean("ok", false)) {
+                battleBmOrig = b0
+                AppState.addLog(
+                    "    · 游戏侧速度设置 settingBattleMaxSpeed ${b0 ?: "?"} → $b1" +
+                        "（counter=${(bm.opt("counter") as? Number)?.toInt() ?: "?"}）",
+                )
+            } else {
+                AppState.addLog("    [!] 写 settingBattleMaxSpeed 失败（${bm?.optString("err").orEmpty().ifEmpty { "未连上" }}）→ 只靠 1s 抢写")
+            }
+        }
+        // ★cs166：本场测速基线（只存不报；下一拍起才有"实测倍率"可比）
+        tsProbeT = Double.NaN
+        tsProbeRts = Double.NaN
+        tsProbeFc = -1
+        tsProbeLogN = 0
+        probeBattleSpeed(null)
+    }
+
+    /**
+     * ★cs166 诊断：采样 `UnityEngine.Time` 并算出**实测有效倍率**与**实际帧率**。
+     *
+     * 为什么要测：timeScale 写 10 与写 60 的战斗时长看起来一样（中位 6.61s / 6.65s），
+     * 需要分清是"写进去没生效"还是"生效了但被游戏改回去"。
+     * 实测结论（2026-12-06）：**写 60 是生效的**（头 1s 实测 ≈62×，`deltaTime ≈ unscaled × timeScale`，
+     * 没有 `maximumDeltaTime` 夹住这回事），但游戏会在一场 2~5s 的战斗里把值改回 1~3 次，
+     * 而旧版补偿是 1s 一次 ⇒ **整场平均只有 10~26×**。所以要提速就压补偿间隔（见 [BATTLE_TS_REFRESH_MS]）。
+     * 测量方式：
+     *   · `Δ(Time.time) / Δ(realtimeSinceStartup)` = 真实生效倍率；
+     *   · `ΔframeCount / Δrts` = 实际帧率；
+     *   · `deltaTime` 被钉在 `maximumDeltaTime` 附近 ⇒ 才算真被 Unity 夹住。
+     * 只读、失败静默；`label` 为空时只更新基线不打日志。
+     */
+    private suspend fun probeBattleSpeed(label: String?) {
+        val r = runCatching { AgentApi.labTimeProbe() }.getOrNull() ?: return
+        val t = (r.opt("t") as? Number)?.toDouble() ?: return
+        val rts = (r.opt("rts") as? Number)?.toDouble() ?: return
+        val fc = r.optInt("fc", -1)
+        val pT = tsProbeT
+        val pR = tsProbeRts
+        val pF = tsProbeFc
+        tsProbeT = t
+        tsProbeRts = rts
+        tsProbeFc = fc
+        if (label == null) return
+        if (pT.isNaN() || pR.isNaN() || rts <= pR) return
+        val eff = (t - pT) / (rts - pR)
+        val fps = if (fc >= 0 && pF >= 0) (fc - pF) / (rts - pR) else Double.NaN
+        val ts = (r.opt("ts") as? Number)?.toDouble()
+        val dt = (r.opt("dt") as? Number)?.toDouble()
+        val udt = (r.opt("udt") as? Number)?.toDouble()
+        val mdt = (r.opt("mdt") as? Number)?.toDouble()
+        // ★cs166 修正：实测证明 `deltaTime ≈ unscaled × timeScale`（0.008×60≈0.5），
+        //   没有"被 maximumDeltaTime 夹住"这回事（那是 2026-12-06 之前的错误猜测）。
+        //   只有 dt 被钉在 maximumDeltaTime 附近（±0.02）才算真被夹。
+        val clamped = (dt != null && mdt != null && mdt > 0 && kotlin.math.abs(dt - mdt) < 0.02)
+        AppState.addLog(
+            "    · $label：实测倍率 ${tsR1(eff)}×（timeScale=${tsR1(ts)}｜${tsR1(fps)}fps" +
+                "｜deltaTime=${tsR3(dt)} unscaled=${tsR3(udt)} maximumDeltaTime=${tsR3(mdt)}" +
+                (if (clamped) "｜★deltaTime 被钉在上限" else "") + "）",
+        )
+    }
+
+    private fun tsR1(v: Double?): String =
+        if (v == null || v.isNaN()) "?" else (kotlin.math.round(v * 10.0) / 10.0).toString()
+
+    private fun tsR3(v: Double?): String =
+        if (v == null || v.isNaN()) "?" else (kotlin.math.round(v * 1000.0) / 1000.0).toString()
+
+    /**
+     * ★cs182（用户 2026-12-06）：**把战斗倍速整体收掉** —— 结算后的选人/三选一不该还是 60x。
+     *
+     * 为什么不能只写 `Time.timeScale=1.0`：我们改了**源头** `BattleTimeScale.speedUpRate=60`，
+     * 游戏下一帧还会按它写回 60 ⇒ 必须先把源头还原成游戏自带值（写前实测 `baseTimeScale=1.0`、
+     * `speedUpRate=4.0`），再写 1.0 才留得住。
+     *
+     * 调用点：
+     *   · [oncePerResultPage] —— **第二个结算页**（stage="later"）点掉之后立刻收（用户指定）；
+     *   · 离开战斗视图时（原来那处 [restoreBattleTimeScale] 调用）也走这里，作兜底。
+     */
+    private suspend fun restoreBattleSpeed(reason: String, silent: Boolean = false) {
+        if (!battleTsUsed) return
+        if (battleTsTarget > 0) {
+            val wantRate = battleRateOrig ?: 4.0
+            val wantBase = battleBaseTsOrig ?: 1.0
+            val bt = runCatching { AgentApi.labBaseTs(wantBase, wantRate) }.getOrNull()
+            if (!silent) {
+                AppState.addLog(
+                    "⚡ 战斗倍速：$reason → 源头 speedUpRate 还原 " +
+                        "${bt?.opt("rate") ?: "?"} → ${bt?.opt("rateAfter") ?: "?"}" +
+                        (if (bt?.optBoolean("ok", false) == true) "" else
+                            "（[!] 还原失败：${bt?.optString("err").orEmpty()}）"),
+                )
+            }
+        }
+        // 源头还原后游戏自己会写回 1.0；这里再读一次，没复位才兜底写 1.0
+        restoreBattleTimeScale(silent = silent)
+    }
+
+    /**
+     * ★cs165 诊断（每次运行只做一次）：dump `BattleManager` 字段，找 `timeScale = 4.0` 的来源。
+     *
+     * 只打"名字像速度/时间轴"或"float 值恰好是 4/2/1/60"的行（最多 40 行），避免把日志灌满。
+     * 只读字段、不写游戏；用完即可删。
+     */
+    private suspend fun dumpBattleManagerFields() {
+        if (bmDumped) return
+        bmDumped = true
+        val r = runCatching { AgentApi.labBmFields() }.getOrNull() ?: return
+        val cls = r.optString("cls")
+        val arr = r.optJSONArray("fields") ?: return
+        AppState.addLog("[诊断] BattleManager=$cls 共 ${arr.length()} 个字段（自身+父类）；只列可疑项：")
+        val nameRe = Regex("speed|scale|time|倍|rate|multi", RegexOption.IGNORE_CASE)
+        var shown = 0
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i)
+            val fv = s.split(' ').firstOrNull { it.startsWith("f=") }
+                ?.removePrefix("f=")?.toDoubleOrNull()
+            val hit = nameRe.containsMatchIn(s) ||
+                (fv != null && (fv == 4.0 || fv == 2.0 || fv == 1.0 || fv == 60.0))
+            if (!hit) continue
+            if (shown >= 40) {
+                AppState.addLog("    …（还有更多，已截断）")
+                break
+            }
+            shown++
+            AppState.addLog("    $s")
+        }
+        if (shown == 0) AppState.addLog("    （没有名字/数值可疑的字段）")
+    }
+
+    /**
+     * ★cs164：**离场检查**（每场最多一次）—— 确认游戏有没有自己把 `timeScale` 复位。
+     *
+     * 用户口径（2026-12-05）：这个参数只对战斗有效，游戏自己管；我们**不主动写回去**。
+     * 这里只读一次：读到 1.0 ⇒ 什么都不做（日志记录"游戏已自行复位"）；
+     * 读到仍是被我们写大的值 ⇒ 说明游戏没管，才兜底写 1.0（否则整张地图会按 60 倍跑）。
+     * 读不到 ⇒ 3s 节流重试，绝不在没确认的情况下盲写。
+     */
+    private suspend fun restoreBattleTimeScale(silent: Boolean = false) {
+        if (!battleTsUsed) return
+        // ★cs168：离场先关 hook，再判要不要兜底复位（否则我们的复位会被 hook 再压回目标值）
+        if (BATTLE_TS_HOOK) runCatching { AgentApi.labTsHook(false) }
+        val now = SystemClock.elapsedRealtime()
+        if (now < battleTsRetryAt) return
+        val ro = runCatching { AgentApi.labTimeScale(null) }.getOrNull()
+        val cur = (ro?.opt("after") as? Number)?.toDouble()
+        if (cur == null) {
+            battleTsRetryAt = now + 3_000L
+            return
+        }
+        battleTsUsed = false
+        battleTsSet = false
+        battleTsRetryAt = 0L
+        if (kotlin.math.abs(cur - 1.0) < 0.01) {
+            if (!silent) AppState.addLog("⚡ 战斗结束：游戏已自行把 timeScale 复位为 1.0（我们不写）")
+            return
+        }
+        if (cur <= 0) {
+            if (!silent) AppState.addLog("⚡ 战斗结束：timeScale=$cur（冻结/异常态，不是我们造成的）→ 不动")
+            return
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        val w = runCatching { AgentApi.labTimeScale(1.0) }.getOrNull()
+        val cost = SystemClock.elapsedRealtime() - t0
+        if (w == null || !w.optBoolean("ok", false)) {
+            battleTsUsed = true                       // 没写成功 ⇒ 下一轮再兜
+            battleTsRetryAt = now + 3_000L
+            if (!silent) AppState.addLog("    [!] 战斗结束但 timeScale 仍是 $cur，兜底写 1.0 失败（${cost}ms）")
+            return
+        }
+        if (!silent) {
+            AppState.addLog(
+                "⚡ 战斗结束：游戏没复位（仍是 $cur）→ 兜底写回 1.0（${cost}ms" +
+                    (if (battleTsFixN > 0) "；期间被游戏改回 $battleTsFixN 次" else "") + "）",
+            )
+        }
     }
 
     private fun intListOf(o: JSONObject, key: String): List<Int> {

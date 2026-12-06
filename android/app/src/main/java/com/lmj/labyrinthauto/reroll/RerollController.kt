@@ -68,7 +68,7 @@ class RerollController(
     private val onRelogin: (suspend () -> LabyrinthApi?)? = null,
 ) {
     suspend fun run(): RerollResult {
-        var top = when (val r = api.top()) {
+        var top = when (val r = topWithRetry("读取顶部信息")) {
             is LabyrinthOperationResult.Success -> r.value
             is LabyrinthOperationResult.Failure ->
                 return RerollResult.Failure("读取黎明界顶部信息失败：${r.message}")
@@ -77,7 +77,7 @@ class RerollController(
         if (skipResume && top.enterId != null) {
             onProgress(RerollProgress(0, 0, "撤退重跑：上一局已作废 → 不沿用，直接废掉重刷", null))
             api.retire(top.enterId!!)
-            top = when (val r = api.top()) {
+            top = when (val r = topWithRetry("废局后重读顶部信息")) {
                 is LabyrinthOperationResult.Success -> r.value
                 is LabyrinthOperationResult.Failure ->
                     return RerollResult.Failure("读取黎明界顶部信息失败：${r.message}")
@@ -227,5 +227,53 @@ bossQuestByArea = j.bossQuestByArea,
         val cleared = top.clearedDifficulties.mapNotNull { it.difficulty }
         val max = if (cleared.isEmpty()) 1 else (cleared.maxOrNull()!! + 1)
         return max.coerceAtMost(5)
+    }
+
+    /**
+     * ★cs179（用户 2026-12-06「怎么运行自己停了」）：读取顶部信息的**网络类失败要重试**。
+     *
+     * 实测现场（05:39:49，第 2/5 局）：`刷开局失败：读取黎明界顶部信息失败：游戏服务器网络请求失败：HTTP 502`
+     * ⇒ 本局不进入迷宫 ⇒ 整轮"成功 1/5"直接收工。原代码第一发 `api.top()` **没有任何重试**，
+     * 一次瞬时 5xx 就把整轮计划终止（登录那侧早有 [com.lmj.labyrinthauto.reroll.RerollUseCase] 的重试，
+     * 唯独这里漏了）。
+     *
+     * 只重试网络类（5xx/429/连接/超时/IOException）—— 验证码/密码/维护/封禁这类重试也没用，直接返回。
+     */
+    private suspend fun topWithRetry(label: String): LabyrinthOperationResult<LabyrinthTop> {
+        var attempt = 0
+        while (true) {
+            attempt++
+            val r = api.top()
+            if (r is LabyrinthOperationResult.Failure && isTransientNet(r.message) && attempt <= TOP_RETRY_MAX) {
+                onProgress(
+                    RerollProgress(
+                        0, 0,
+                        "$label 网络波动（第 $attempt 次）：${r.message.take(60)} → ${TOP_RETRY_DELAY_MS / 1000}s 后重试",
+                        null,
+                    ),
+                )
+                delay(TOP_RETRY_DELAY_MS)
+            } else {
+                return r
+            }
+        }
+    }
+
+    /** 瞬时网络类才重试（与 RerollUseCase.isRetryableLoginFailure 同口径） */
+    private fun isTransientNet(message: String): Boolean {
+        if (message.contains("验证码") || message.contains("密码") ||
+            message.contains("维护") || message.contains("封禁") || message.contains("凭据")
+        ) return false
+        if (Regex("HTTP\\s*(429|5[0-9][0-9])").containsMatchIn(message)) return true
+        return message.contains("网络请求失败") || message.contains("网络连接失败") ||
+            message.contains("Empty response") || message.contains("IOException") ||
+            message.contains("ConnectException") || message.contains("SocketTimeout") ||
+            message.contains("连接中断") || message.contains("超时")
+    }
+
+    private companion object {
+        /** ★cs179：`api.top()` 遇到瞬时网络错误的重试次数与间隔 */
+        const val TOP_RETRY_MAX = 3
+        const val TOP_RETRY_DELAY_MS = 3_000L
     }
 }

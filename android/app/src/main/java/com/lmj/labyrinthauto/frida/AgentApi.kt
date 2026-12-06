@@ -876,6 +876,99 @@ object AgentApi {
     suspend fun labSelSpeedup(speed: Double = 50.0, timeoutMs: Long = T_FAST): JSONObject? =
         obj("labSelSpeedup", listOf<Any?>(speed), timeoutMs)
 
+    /**
+     * ★★2026-12-05（用户"战斗倍速"）：直调 `UnityEngine.Time.set_timeScale`，写后回读校验。
+     *
+     * **不走 hook**（pcrtool 的 ub_booster 靠 `Interceptor.attach` 每帧重写 `Time.set_timeScale`；
+     * 用户不偏好 hook）：我们的用法是**进战斗写一次 + 战斗内 1s 一次被改回就重写**。
+     * 安全阀在 JS 侧：入参非有限数或 ≤0 一律按 1.0 处理；写前读到 ≤0/NaN 则**拒绝写**。
+     * 返回 `{ok, before, after, ro, spd, quad, gs, err, ms}`，`before`/`after` = 写前/写后的 timeScale。
+     * @param scale `null` ⇒ **只读**（不写，`after == before`）——用来查"倍速还在不在"
+     * @param detail 非 false ⇒ 顺带读 4.0 的来源：`BattleManager+0x152`（isSpeedMode，2 倍）、
+     *   `+0x154`（isBattleSpeedQuadruple，4 倍）、`+0x1DC`（gameState）⇒ `{spd, quad, gs}`
+     */
+    suspend fun labTimeScale(
+        scale: Double? = 1.0,
+        detail: Boolean = false,
+        timeoutMs: Long = T_FAST,
+    ): JSONObject? =
+        obj("labTimeScale", listOf<Any?>(scale, if (detail) 1 else 0), timeoutMs)
+
+    /**
+     * ★cs166 诊断（只读）：一次读全 `UnityEngine.Time` 的速度相关静态属性。
+     * 返回 `{ok, ts, dt, udt, mdt, t, rts, fc, err, ms}` = timeScale / deltaTime /
+     * unscaledDeltaTime / maximumDeltaTime / Time.time（游戏时间）/ realtimeSinceStartup（墙钟）/ frameCount。
+     *
+     * 用途：验证"timeScale 写 60 与写 10 一样快"的原因是否 = `deltaTime` 被 `maximumDeltaTime`
+     * （默认 0.3333s）夹住（30fps 下封顶 ~10 倍）。调用方隔一段时间取两次，
+     * `(Δt / Δrts)` = 实测有效倍率；`dt ≈ mdt` 成立即表示正在被夹。
+     */
+    suspend fun labTimeProbe(timeoutMs: Long = T_FAST): JSONObject? =
+        obj("labTimeProbe", timeoutMs = timeoutMs)
+
+    /**
+     * ★cs167 实验：读写 `BattleManager+0x164 settingBattleMaxSpeed`（int，游戏自带 4）。
+     * 思路：如果游戏是"读这个字段来决定把 timeScale 写回多少"，改成 60 就能让**游戏自己**维持 60，
+     * 不用我们 1s 抢写。只写在**本场战斗实例**上（BM 随战斗销毁），`v = null` 只读。
+     * 返回 `{ok, before, after, counter, cls, err}`；`counter` = `+0x160` 的"速度被外部改写"计数。
+     */
+    suspend fun labBmSpeed(v: Double?, timeoutMs: Long = T_FAST): JSONObject? =
+        obj("labBmSpeed", listOf<Any?>(v), timeoutMs)
+
+    /**
+     * ★cs174 战斗倍速**源头**（用户 2026-12-06："用 hook 找到 4.0 的来源在哪里"）：
+     * 直写 `BattleTimeScale`（`BattleManager+0x4C0`）的 `baseTimeScale`(+0x18)。
+     *
+     * 为什么是它：cs173 反汇编证明 4.0 不是字面常量 —— 写点是
+     * `movss xmm0,[1.0] → call get_BaseTimeScale() → mulss xmm0,[1.0] → call set_timeScale`，
+     * hook 抓到的值分布是 1→3.99 的渐变（`base × 缓动系数`）。把 base 写成 60，游戏每帧自己就写 60，
+     * 不必再靠 hook 抢写。返回 `{ok, cls, btsCls, before, after, rate, flag, quad, err}`，`v = null` 只读。
+     */
+    suspend fun labBaseTs(v: Double?, vRate: Double? = null, vQuad: Double? = null, timeoutMs: Long = T_FAST): JSONObject? =
+        obj("labBaseTs", listOf<Any?>(v, vRate, vQuad), timeoutMs)
+
+    /**
+     * ★cs168 战斗倍速 **hook**（用户 2026-12-06 指定；照 pcrtool `ub_booster.js` 的写法）：
+     * 挂 `UnityEngine.Time.set_timeScale`，`onLeave` 里发现游戏把值改掉就立刻补写目标值
+     * （`forcing` 防重入、只在 `BattleManager.gameState==PLAY` 且入参 >0 时动手）。
+     *
+     * hook 只装一次、不 detach；`on=false` 只翻标志。装不上返回 `ok=false + err`，
+     * 调用方继续用 1s 抢写兜底（`labTimeScale`）。
+     * 返回 `{ok, on, target, addr, hits, err}`。
+     */
+    suspend fun labTsHook(on: Boolean, target: Double = 60.0, timeoutMs: Long = T_FAST): JSONObject? =
+        obj("labTsHook", listOf<Any?>(if (on) 1 else 0, target), timeoutMs)
+
+    /**
+     * ★cs169 诊断（用户 2026-12-06）：hook 的本来目的是**找出 4.0 的来源**。
+     * 打开后，游戏每次把 `timeScale` 写成 **4.0** 就抓一次调用栈、按调用点去重打印
+     * `libil2cpp.so+0x…`（拿去 `Il2CppDumper/dump.cs` 的 `// RVA: 0x…` 查方法名）。
+     * 只抓栈、不改行为；`max` 默认 12 个调用点。
+     */
+    suspend fun labTsTrace(on: Boolean, max: Int = 12, timeoutMs: Long = T_FAST): JSONObject? =
+        obj("labTsTrace", listOf<Any?>(if (on) 1 else 0, max), timeoutMs)
+
+    /** ★cs169：取 trace 结果 + hook 的写入统计（`calls/nullArg/vals/ours`） */
+    suspend fun labTsTraceDump(timeoutMs: Long = T_FAST): JSONObject? =
+        obj("labTsTraceDump", timeoutMs = timeoutMs)
+
+    /**
+     * ★cs171 诊断：**从方法入口线性反汇编到调用点**（RVAs 与 `dump.cs` 对齐）。
+     * 返回 `{from,to,ins:[末尾 8 条],floats:[方法内所有 [rip+…] 浮点读取及值],err}`。
+     * `floats` 里出现 4 ⇒ 4.0 是 `.rodata` 里的硬编码常量（不可从字段改）。
+     */
+    suspend fun labTsDis(startRva: Long, callRva: Long, timeoutMs: Long = T_FAST): JSONObject? =
+        obj("labTsDis", listOf<Any?>(startRva.toDouble(), callRva.toDouble()), timeoutMs)
+
+    /**
+     * ★cs165 诊断（一次性）：dump `BattleManager`（`ViewBattle+0x100`）的全部字段
+     * —— 名 / 偏移 / float 值 / int 值（自身类 + 父类，最多 120 条）。
+     * 用来找"进战斗时 `timeScale` 为什么是 4.0"的来源（游戏里 1/2/4 倍速可调 ⇒ 有个字段在变）。
+     * 返回 `{cls, n, fields:[…], err}`；只读，不写游戏。
+     */
+    suspend fun labBmFields(timeoutMs: Long = T_FAST): JSONObject? =
+        obj("labBmFields", timeoutMs = timeoutMs)
+
 
     /**
      * ★公会选择页（263）卡列表**轻读**（2026-11-09 定型）：字段直取，真机实测 **9ms**。

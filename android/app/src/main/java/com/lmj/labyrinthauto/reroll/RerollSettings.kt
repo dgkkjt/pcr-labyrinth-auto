@@ -134,6 +134,48 @@ object RerollSettings {
             .apply()
     }
 
+    // ────────────────────── 实验功能（隐藏开关，2026-12-06 用户）──────────────────────
+    //   用户口径：战斗加速做成可开关、**默认关闭**，入口**藏起来**（连点「说明」里的版本号 7 次，
+    //   同安卓开发者选项）。解锁状态与开关值都存这里，跟着 `reroll` 这份 prefs。
+
+    /** 解锁标记（点满 7 次后为 true，之后「高级设置」里多出「实验」一小块） */
+    fun expUnlocked(context: Context): Boolean =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("expUnlocked", false)
+
+    fun setExpUnlocked(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("expUnlocked", on)
+            .apply()
+    }
+
+    /**
+     * ★战斗加速（实验）—— **默认 false**。关着的时候 `MazeLoop` 完全不碰 `Time.timeScale`，
+     * 也不写 `BattleTimeScale.speedUpRate`（等于这台设备上不存在该功能）。
+     */
+    fun battleTurbo(context: Context): Boolean =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("battleTurbo", false)
+
+    fun setBattleTurbo(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("battleTurbo", on)
+            .apply()
+    }
+
+    /** ★2026-12-06：战斗加速的目标倍速（滑动条 5~60，默认 60） */
+    fun battleTurboScale(context: Context): Int =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getInt("battleTurboScale", 60)
+            .coerceIn(5, 60)
+
+    fun setBattleTurboScale(context: Context, value: Int) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putInt("battleTurboScale", value.coerceIn(5, 60))
+            .apply()
+    }
+
     /**
      * 各初始公会的局数：**下标 = 公会 id（1..[GUILD_MAX]）**，`[0]` 恒 0 占位；长度 GUILD_MAX+1。
      * 全 0 = 没配（此时「一键黎明界」应当被拦住）。

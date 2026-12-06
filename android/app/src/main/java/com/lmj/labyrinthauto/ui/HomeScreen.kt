@@ -24,6 +24,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -44,6 +45,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -283,6 +285,9 @@ fun HomeScreen(
     var overlayDraggable by remember { mutableStateOf(RerollSettings.loadOverlayDraggable(context)) }
     // ★首次使用说明：状态 + 首次进首页自动弹出（标记持久化在 RerollSettings）
     var guideOpen by remember { mutableStateOf(false) }
+    // ★2026-12-06（用户）：实验入口解锁状态提到首页层 —— `OtherTab()` 没有参数、Compose 会跳过重组，
+    //   在「说明」里解锁后如果只改 prefs，回到「其他」页不会刷新（实测踩到）⇒ 用状态 + 回调传下去。
+    var expUnlocked by remember { mutableStateOf(RerollSettings.expUnlocked(context)) }
     LaunchedEffect(Unit) {
         if (!RerollSettings.loadGuideShown(context)) guideOpen = true
     }
@@ -307,10 +312,16 @@ fun HomeScreen(
         )
     }
 
-    LaunchedEffect(overlayGranted, overlayOn) {
-        if (overlayGranted == true && overlayOn) OverlayWindow.show()
+    // ★2026-12-06（用户）：整屏日志面板打开时把状态悬浮小胶囊也收起来，否则它压在第一行上；
+    //   关掉面板（或悬浮窗本身关着）时恢复。
+    LaunchedEffect(overlayGranted, overlayOn, logOpen) {
+        if (logOpen) OverlayWindow.hide()
+        else if (overlayGranted == true && overlayOn) OverlayWindow.show()
     }
 
+    // ★2026-12-06（用户："日志区域太窄"）：整屏覆盖要在**根层**画，不能塞进 Scaffold 内容区
+    //   —— 否则会被顶栏/分页标签/底部按钮三面挤掉，低分辨率下更明显。
+    Box(Modifier.fillMaxSize()) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -570,16 +581,23 @@ fun HomeScreen(
                         },
                     )
                     2 -> StrategyTab()
-                    else -> OtherTab()
+                    else -> OtherTab(expUnlocked = expUnlocked)
                 }
-                // 日志：默认只有一条 peek（不占屏）；点开变成覆盖式面板
+                // 日志：内容区只留一条 peek（不占屏）；点开由根层的 [LogPanel] 整屏覆盖
                 LogDock(
                     log = log,
                     open = logOpen,
                     onToggle = { logOpen = !logOpen },
-                    onClear = { AppState.clearLog() },
                 )
             }
+        }
+    }
+        // ★整屏日志面板（画在 Scaffold 之上 ⇒ 顶栏/分页/底部按钮都被盖住，屏幕全给日志）
+        if (logOpen) {
+            LogPanel(
+                log = log,
+                onClose = { logOpen = false },
+            )
         }
     }
 
@@ -598,6 +616,7 @@ fun HomeScreen(
                 RerollSettings.saveGuideShown(context)
                 updateOpen = true
             },
+            onUnlocked = { expUnlocked = true },
             onDismiss = {
                 guideOpen = false
                 RerollSettings.saveGuideShown(context)
@@ -989,9 +1008,13 @@ private fun ExEquipCard() {
 
 /** 标签页 ④：其他 —— EX 装备保存/还原（2026-11-06 用户：从自动迷宫页挪出来单独放） */
 @Composable
-private fun OtherTab() {
+private fun OtherTab(expUnlocked: Boolean) {
     val ctx = LocalContext.current
     var autoRestore by remember { mutableStateOf(ExEquipStore.autoRestore(ctx)) }
+    // ★2026-12-06（用户）：**实验**一条 —— 入口隐藏（「说明」里连点版本号 15 次解锁），全部默认关闭。
+    //   `expUnlocked` 由首页层传下来（本函数没参数时 Compose 会跳过重组，读 prefs 也不会刷新）。
+    var turbo by remember { mutableStateOf(RerollSettings.battleTurbo(ctx)) }
+    var turboScale by remember { mutableStateOf(RerollSettings.battleTurboScale(ctx)) }
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 64.dp),
@@ -1034,6 +1057,51 @@ private fun OtherTab() {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SectionTitle("点击节奏")
                     TapProbeCard(ctx)
+                }
+            }
+        }
+        // ★2026-12-06（用户）：**实验**（默认隐藏）—— 解锁后在这里多一条「战斗加速」+ 倍速滑动条 5~60。
+        if (expUnlocked) {
+            item {
+                Card(
+                    Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                ) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SectionTitle("实验")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            // 只留标题（用户 2026-12-06：不用说明文字）
+                            Text("战斗加速", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                            Switch(
+                                checked = turbo,
+                                onCheckedChange = {
+                                    turbo = it
+                                    RerollSettings.setBattleTurbo(ctx, it)
+                                },
+                            )
+                        }
+                        if (turbo) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("倍速", style = MaterialTheme.typography.bodyMedium)
+                                Spacer(Modifier.weight(1f))
+                                Text(
+                                    "×$turboScale",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            Slider(
+                                value = turboScale.toFloat(),
+                                onValueChange = { v -> turboScale = v.roundToInt() },
+                                onValueChangeFinished = {
+                                    RerollSettings.setBattleTurboScale(ctx, turboScale)
+                                },
+                                valueRange = 5f..60f,
+                                // 5..60 共 56 个整数档 ⇒ 中间 54 个步进
+                                steps = 54,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2882,40 +2950,10 @@ private fun SectionTitle(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** 日志区：默认一条 peek（最后一行），点开是覆盖式面板（分享/清空/收起都在里面） */
+/** 日志区（内容区里只留一条 peek：最后一行 + 展开/收起；点开由根层的 [LogPanel] 整屏覆盖） */
 @Composable
-private fun BoxScope.LogDock(log: List<String>, open: Boolean, onToggle: () -> Unit, onClear: () -> Unit) {
-    val ctx = LocalContext.current
-    // 2026-10-27：这个入口改成中性的「日志文件」，真正的分享动作挪到二级（点开某一次运行之后）
-    var exportOpen by remember { mutableStateOf(false) }
+private fun BoxScope.LogDock(log: List<String>, open: Boolean, onToggle: () -> Unit) {
     Column(Modifier.align(Alignment.BottomCenter)) {
-        if (open) {
-            Surface(
-                Modifier
-                    .fillMaxWidth()
-                    .fillMaxSize(),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-            ) {
-                Column(Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("日志 · ${log.size} 行", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { exportOpen = true }) { Text("日志文件") }
-                        TextButton(onClick = onClear) { Text("清空") }
-                        TextButton(onClick = onToggle) { Text("收起") }
-                    }
-                    HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                    LazyColumn(Modifier.fillMaxSize()) {
-                        items(log) { line ->
-                            Text(
-                                line,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                    }
-                }
-            }
-        }
         Surface(
             Modifier
                 .fillMaxWidth()
@@ -2944,48 +2982,40 @@ private fun BoxScope.LogDock(log: List<String>, open: Boolean, onToggle: () -> U
             }
         }
     }
-    if (exportOpen) {
-        LogExportDialog(onDismiss = { exportOpen = false })
-    }
 }
 
 /**
- * 日志与诊断包（2026-10-27 用户口径，两级 = **本次运行 → 单局**）。
+ * **整屏日志面板**（2026-12-06 用户："日志区域太窄"）。
  *
- * ```
- * ▸ 本次运行 10-27 21:47   成功 5/5 局 · 1小时50分        [生成诊断包]
- *     ├ 第 1 局 21:49 成功 26分钟 51000分                [选这一局]
- *     └ 第 5 局 23:40 成功 27分钟 51600分
- * ```
+ * 改到根层画（盖住顶栏 / 分页标签 / 底部按钮），面板自己的两行标题压成**一行**：
+ * `[运行][实时] … [诊断/反馈][清空][收起]`，下面直接就是列表 —— 可显示区域比原来多出
+ * 顶部标题条 + 分页条 + 底部按钮三块的高度，低分辨率屏上收益更明显。
  *
- * * 顶层「生成诊断包」= session + **该次运行的全部单局**（+ 同时段的崩溃记录）；
- * * 某一局「选这一局」= session + **这一局**；
- * * 只打用户选中的，**不扫全部历史**；
- * * 生成只落在 cache，界面上「保存到本地」才写进公共「下载」（= 以前的"复制到下载"）；
- * * 老的三件套（分享 / 打开 / 复制到下载）仍保留，但降级到"点某一行才展开"的原始文件层；
- * * **只有会话日志的运行折叠成一行**（每次启动都会新增一条，摊开会把有用的运行挤出屏幕）。
+ * 「运行」= 分层列表（本次运行 → 各局，点某局看原文）；「实时」= 当前进程逐行日志。
  */
 @Composable
-private fun LogExportDialog(onDismiss: () -> Unit) {
+private fun LogPanel(log: List<String>, onClose: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val sessions = remember { LogFile.listSessions(20) }
-    // ★只有会话日志的运行（开一下应用就被关掉）单独折叠成一行（2026-10-27 用户："折叠一下这些仅会话的"）：
-    //   每次启动都会新增一条，摊开摆会把真正有单局的运行挤出屏幕。
-    //   例外：**本次运行**哪怕还没跑出单局，也留在上面（它才是用户最可能要的那条）
-    val withRuns = remember(sessions) { sessions.filter { it.runs.isNotEmpty() || it.current } }
-    val emptyOnly = remember(sessions) { sessions.filter { it.runs.isEmpty() && !it.current } }
-    // 默认展开最近一次**有单局**的运行：用户八成就是来发"刚才那次"的
-    var openSession by remember {
-        mutableStateOf<String?>((withRuns.firstOrNull { it.runs.isNotEmpty() } ?: withRuns.firstOrNull())?.key)
-    }
-    var emptyOpen by remember { mutableStateOf(false) }
-    var openFiles by remember { mutableStateOf<String?>(null) }
+    /** 0 = 运行（分层列表，默认）｜1 = 实时（逐行） */
+    var tab by remember { mutableIntStateOf(0) }
+    var openRun by remember { mutableStateOf<LogFile.RunEntry?>(null) }
+    var sessions by remember { mutableStateOf<List<LogFile.SessionEntry>>(emptyList()) }
+    var loaded by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var pack by remember { mutableStateOf<DiagPack.Result?>(null) }
-    // ★「提交反馈」时暂存这个包（反馈页开着的时候把诊断包页收起来，避免两层弹窗叠着）
     var feedbackPack by remember { mutableStateOf<DiagPack.Result?>(null) }
+    // 打开面板 / 从原文返回时重新解析一次（跑到一半的局文件在变长）
+    LaunchedEffect(openRun, tab) {
+        if (openRun == null && tab == 0) {
+            sessions = withContext(Dispatchers.IO) {
+                runCatching { LogFile.listSessions(20) }.getOrDefault(emptyList())
+            }
+            loaded = true
+        }
+    }
 
+    /** 诊断包：和原来那个对话框同一套（生成 → 保存到本地 / 提交反馈），现在挂在列表行与原文页上 */
     fun makePack(title: String, entries: List<LogFile.LogEntry>) {
         if (busy) return
         busy = true
@@ -2999,122 +3029,61 @@ private fun LogExportDialog(onDismiss: () -> Unit) {
         }
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("日志与诊断包")
-                Spacer(Modifier.width(8.dp))
-                // ★2026-11-13（用户）：**全部用户反馈**的列表入口放在这一级（不是每条日志里），
-                //   用户能自己看处理进度；App 侧不收集任何额外用户信息。
-                TextButton(onClick = {
-                    runCatching {
-                        ctx.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(FEEDBACK_LIST_URL))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    }
-                }) { Text("查看反馈", style = MaterialTheme.typography.labelSmall) }
-            }
-        },
-        text = {
-            Column {
-                Text(
-                    "选一整次运行 = 会话 + 该次全部单局；选某一局 = 只打这一局。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainer) {
+        Box(Modifier.fillMaxSize().systemBarsPadding()) {
+            val run = openRun
+            if (run != null) {
+                RunLogDetail(
+                    run = run,
+                    onBack = { openRun = null },
+                    onPack = { makePack(run.title, run.files) },
                 )
-                if (busy) {
-                    Spacer(Modifier.height(6.dp))
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                }
-                Spacer(Modifier.height(8.dp))
-                LazyColumn(Modifier.height(400.dp)) {
-                    if (sessions.isEmpty()) {
-                        item { Text("还没有日志（跑一局就有了）", style = MaterialTheme.typography.bodyMedium) }
-                    }
-                    items(withRuns) { s ->
-                        SessionRow(
-                            s = s,
-                            expanded = openSession == s.key,
-                            onToggle = { openSession = if (openSession == s.key) null else s.key },
-                            onPack = { makePack(s.title, s.files) },
+            } else {
+                Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp)) {
+                    // 一行搞定：页签 + 操作（诊断包/反馈已经并进列表行，不再单独占一个按钮）
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FilterChip(
+                            selected = tab == 0,
+                            onClick = { tab = 0 },
+                            label = { Text("运行", style = MaterialTheme.typography.labelMedium) },
                         )
-                        if (openSession == s.key) {
-                            for (r in s.runs) {
-                                RunRow(
-                                    r = r,
-                                    filesOpen = openFiles == r.key,
-                                    onToggleFiles = { openFiles = if (openFiles == r.key) null else r.key },
-                                    onPack = {
-                                        // 单局诊断包 = 会话 + 这一局（会话日志有就带上，没有就只带这一局）
-                                        makePack(
-                                            "${s.title} / ${r.title}",
-                                            listOfNotNull(s.sessionFile) + r.files,
-                                        )
-                                    },
-                                )
-                            }
-                            if (s.runs.isEmpty()) {
+                        Spacer(Modifier.width(6.dp))
+                        FilterChip(
+                            selected = tab == 1,
+                            onClick = { tab = 1 },
+                            label = { Text("实时", style = MaterialTheme.typography.labelMedium) },
+                        )
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = onClose) { Text("收起") }
+                    }
+                    HorizontalDivider(Modifier.padding(bottom = 4.dp))
+                    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(bottom = 4.dp))
+                    if (tab == 1) {
+                        LazyColumn(Modifier.fillMaxSize()) {
+                            items(log) { line ->
                                 Text(
-                                    "这次还没有单局日志（会话日志就在这一条里）",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(start = 10.dp, bottom = 6.dp),
+                                    line,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
                                 )
                             }
                         }
-                    }
-                    if (emptyOnly.isNotEmpty()) {
-                        item {
-                            // 折叠行：一次点开，里面是原样的 session 行（每条仍可单独生成诊断包）
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clickable { emptyOpen = !emptyOpen }
-                                    .padding(vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    if (emptyOpen) "▾" else "▸",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    "其余 ${emptyOnly.size} 次运行（只有会话日志）",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                            if (emptyOpen) {
-                                for (s in emptyOnly) {
-                                    SessionRow(
-                                        s = s,
-                                        expanded = false,
-                                        onToggle = {},
-                                        onPack = { makePack(s.title, s.files) },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    item {
-                        HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                        SampleStatsSection()
+                    } else if (!loaded) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    } else {
+                        RunListPanel(
+                            sessions = sessions,
+                            onOpenRun = { openRun = it },
+                            onPackSession = { s -> makePack(s.title, s.files) },
+                        )
                     }
                 }
             }
-        },
-    )
+        }
+    }
 
     pack?.takeIf { feedbackPack == null }?.let { p ->
         AlertDialog(
-            // 用户口径（2026-10-27）：只有「取消 / 保存到本地」，不要"发送/分享"——
-            // 模拟器里一般不装微信/QQ，分享面板点了也是空的；保存到本地 = 以前的「复制到下载」。
-            // 2026-11-01 用户新增：「提交反馈」——带着这个包直接开 issue（反馈对话框会自动选中它）。
             onDismissRequest = {
                 DiagPack.discard(p)
                 pack = null
@@ -3133,7 +3102,6 @@ private fun LogExportDialog(onDismiss: () -> Unit) {
             },
             confirmButton = {
                 Row {
-                    // ★带着这个包直接提反馈（2026-11-01 用户）：反馈对话框里已自动选中它
                     TextButton(onClick = { feedbackPack = p }) { Text("提交反馈") }
                     TextButton(onClick = {
                         pack = null
@@ -3158,157 +3126,186 @@ private fun LogExportDialog(onDismiss: () -> Unit) {
             },
         )
     }
-
-    // 反馈页（从这个包进来）：关掉后回到「诊断包」页，包还在，用户仍可保存或取消
     feedbackPack?.let { fp ->
         FeedbackDialog(initialPack = fp, onDismiss = { feedbackPack = null })
     }
 }
 
 /**
- * 一级行 = **本次运行**：中文标题 + 状态徽章 + 「生成诊断包」。
- * 点标题区展开/收起二级（单局列表）。
+ * 「运行」面板：本次运行 → 各局（二级折叠）。
+ *
+ * 每行都带**语义色徽章**（成功/有未完成/有中断/进行中/仅会话），一眼能扫出哪次成功了；
+ * 「诊断包」按钮印在运行行右侧（原来那个独立的诊断/反馈对话框已并进来，不再重复一份列表）。
+ * 点**局**行 = 看那一局日志原文；点**运行**行 = 展开/收起它的各局。
  */
 @Composable
-private fun SessionRow(
-    s: LogFile.SessionEntry,
-    expanded: Boolean,
-    onToggle: () -> Unit,
-    onPack: () -> Unit,
+private fun RunListPanel(
+    sessions: List<LogFile.SessionEntry>,
+    onOpenRun: (LogFile.RunEntry) -> Unit,
+    onPackSession: (LogFile.SessionEntry) -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    // 最近一次在最上面；默认展开本次运行（用户八成就是来看它）
+    val ordered = remember(sessions) { sessions.sortedByDescending { it.sortMs } }
+    var openKey by remember(sessions) {
+        mutableStateOf<String?>(ordered.firstOrNull { it.current }?.key ?: ordered.firstOrNull()?.key)
+    }
+    LazyColumn(Modifier.fillMaxSize()) {
+        if (sessions.isEmpty()) {
+            item { Text("还没有日志（跑一局就有了）", style = MaterialTheme.typography.bodyMedium) }
+        }
+        items(ordered) { s ->
             Row(
                 Modifier
-                    .weight(1f)
-                    .clickable(onClick = onToggle)
-                    .padding(vertical = 2.dp),
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    if (expanded) "▾" else "▸",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Spacer(Modifier.width(6.dp))
-                Column(Modifier.weight(1f)) {
+                Row(
+                    Modifier
+                        .weight(1f)
+                        .clickable { openKey = if (openKey == s.key) null else s.key },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        s.title,
-                        style = MaterialTheme.typography.bodyLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        "${s.timeText} ｜ ${s.detail}",
+                        if (openKey == s.key) "▾" else "▸",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = MaterialTheme.colorScheme.primary,
                     )
+                    Spacer(Modifier.width(6.dp))
+                    Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                if (s.current && !s.title.startsWith("本次运行")) "本次运行 · " + s.title else s.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            LogBadge(s.badge, s.tone)
+                        }
+                        Text(
+                            s.timeText + " ｜ " + s.detail,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                TextButton(onClick = { onPackSession(s) }) {
+                    Text("诊断包", style = MaterialTheme.typography.labelSmall)
                 }
             }
-            Spacer(Modifier.width(6.dp))
-            LogBadge(s.badge, s.tone)
-            TextButton(onClick = onPack) { Text("诊断包", style = MaterialTheme.typography.labelSmall) }
+            if (openKey == s.key) {
+                if (s.runs.isEmpty()) {
+                    Text(
+                        if (s.current) "这一局还没写完（看上面的「实时」页）" else "这次没有单局日志",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 22.dp, bottom = 6.dp),
+                    )
+                }
+                // ★各局：点一下看原文
+                for (r in s.runs) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenRun(r) }
+                            .padding(start = 22.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(r.title, style = MaterialTheme.typography.bodyMedium)
+                                Spacer(Modifier.width(6.dp))
+                                LogBadge(r.badge, r.tone)
+                            }
+                            Text(
+                                r.timeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            "›",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
         }
-        // 单局行（二级）由对话框按 s.runs 逐个渲染 —— 这里只管这一行本身
-        HorizontalDivider()
+        item {
+            HorizontalDivider(Modifier.padding(vertical = 6.dp))
+            // 原「查看反馈」入口（并进这里，避免又多一个对话框）
+            val ctx = LocalContext.current
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = {
+                    runCatching {
+                        ctx.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(FEEDBACK_LIST_URL))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    }
+                }) { Text("查看反馈", style = MaterialTheme.typography.labelSmall) }
+            }
+            SampleStatsSection()
+        }
     }
 }
 
 /**
- * 二级行 = **单局**：`第 1 局 · 21:49` + 成功/失败徽章 + 时长/总分 + 「选这一局」。
- * 点行本身展开原始文件（分享 / 打开 / 复制到下载）——分享面板就降在这一层。
+ * 某一局的**日志原文**（从磁盘按需读尾部 [LogFile.readTail]，最多显示最后 3000 行）。
+ * 顶部：返回 + 局名 + 语义色徽章 + 「诊断包」/「分享」。
  */
 @Composable
-private fun RunRow(
-    r: LogFile.RunEntry,
-    filesOpen: Boolean,
-    onToggleFiles: () -> Unit,
-    onPack: () -> Unit,
-) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(start = 14.dp),
-    ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clickable(onClick = onToggleFiles)
-                .padding(top = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+private fun RunLogDetail(run: LogFile.RunEntry, onBack: () -> Unit, onPack: () -> Unit) {
+    val ctx = LocalContext.current
+    var lines by remember(run.key) { mutableStateOf<List<String>?>(null) }
+    var note by remember(run.key) { mutableStateOf("") }
+    LaunchedEffect(run.key) {
+        val f = run.files.firstOrNull()?.f
+        val text = withContext(Dispatchers.IO) {
+            if (f == null) "" else runCatching { LogFile.readTail(f) }.getOrDefault("")
+        }
+        val all = text.split('\n').filter { it.isNotEmpty() }
+        lines = all.takeLast(3000)
+        note = if (all.size > 3000) "只显示最后 3000 行 · ${run.detail}" else run.detail
+    }
+    Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("‹ 返回") }
             Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(run.title, style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.width(6.dp))
+                    LogBadge(run.badge, run.tone)
+                }
                 Text(
-                    r.title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    "${r.timeText} ｜ ${r.detail}",
+                    run.timeText + (if (note.isEmpty()) "" else " · " + note),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Spacer(Modifier.width(6.dp))
-            LogBadge(r.badge, r.tone)
-            TextButton(onClick = onPack) { Text("选这一局", style = MaterialTheme.typography.labelSmall) }
-        }
-        if (filesOpen) {
-            Column(Modifier.padding(start = 8.dp, bottom = 4.dp)) {
-                for (e in r.files) LogFileRow(e)
+            TextButton(onClick = onPack) { Text("诊断包", style = MaterialTheme.typography.labelSmall) }
+            val f = run.files.firstOrNull()?.f
+            if (f != null) {
+                TextButton(onClick = {
+                    runCatching { LogFile.share(ctx, f) }
+                        .onFailure { err ->
+                            Toast.makeText(ctx, "分享失败：${err.message ?: "原因未知"}", Toast.LENGTH_LONG).show()
+                        }
+                }) { Text("分享", style = MaterialTheme.typography.labelSmall) }
             }
         }
-    }
-}
-
-/** 原始文件行：文件名（等宽，对日志时能直接念出来）+ 三个老动作 */
-@Composable
-private fun LogFileRow(e: LogFile.LogEntry) {
-    val ctx = LocalContext.current
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(top = 4.dp),
-    ) {
-        Text(
-            e.name,
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontFamily.Monospace,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            "${e.time} ｜ ${e.sizeKb} KB" + (if (e.dir.isNotEmpty()) " ｜ ${e.dir}/" else ""),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        // ★三个动作（2026-10-19 用户：模拟器上没微信/QQ，分享面板没用）：
-        //   分享 = 系统分享面板；打开 = 文件管理器/文本查看器；复制 = 拷进公共 Download
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            TextButton(onClick = {
-                runCatching { LogFile.share(ctx, e.f) }
-                    .onFailure { err ->
-                        Toast.makeText(ctx, "分享失败：${err.message ?: "原因未知"}", Toast.LENGTH_LONG).show()
-                    }
-            }) { Text("分享", style = MaterialTheme.typography.labelSmall) }
-            TextButton(onClick = {
-                if (!LogFile.openWithViewer(ctx, e.f)) {
-                    Toast.makeText(ctx, "没有能打开它的应用", Toast.LENGTH_SHORT).show()
+        HorizontalDivider(Modifier.padding(vertical = 6.dp))
+        val ls = lines
+        if (ls == null) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        } else if (ls.isEmpty()) {
+            Text("读不到日志内容（文件可能已被清理）", style = MaterialTheme.typography.bodyMedium)
+        } else {
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(ls) { line ->
+                    Text(line, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                 }
-            }) { Text("打开", style = MaterialTheme.typography.labelSmall) }
-            TextButton(onClick = {
-                runCatching { LogFile.copyToDownloads(ctx, e.f) }
-                    .onSuccess { Toast.makeText(ctx, "已复制到下载目录", Toast.LENGTH_SHORT).show() }
-                    .onFailure { err ->
-                        Toast.makeText(ctx, "复制失败：${err.message ?: "原因未知"}", Toast.LENGTH_LONG).show()
-                    }
-            }) { Text("复制到下载", style = MaterialTheme.typography.labelSmall) }
+            }
         }
     }
 }
@@ -3640,6 +3637,8 @@ private fun GuideDialog(
     rootOk: Boolean?,
     onRequestRoot: () -> Unit,
     onRequestOverlay: () -> Unit,
+    /** ★2026-12-06：连点版本号解锁实验后通知首页刷新（`OtherTab` 无参数，不通知不会重组） */
+    onUnlocked: () -> Unit,
     versionName: String,
     hasNewVersion: Boolean,
     onCheckUpdate: () -> Unit,
@@ -3648,6 +3647,9 @@ private fun GuideDialog(
     val ctx = LocalContext.current
     val needsOverlay = overlayGranted != true
     val needsRoot = rootOk != true
+    // ★2026-12-06（用户）：**隐藏的实验入口** —— 连点底部「版本 x.y.z」7 次解锁，
+    //   同安卓「开发者选项」（点 4 次先给一句提示，避免完全不知道在点啥）。
+    var verTaps by rememberSaveable { mutableIntStateOf(0) }
     // ★两个标签页（2026-11-01 用户："更新记录不要塞在长文底部"）：
     //   0 = 使用说明，1 = 更新记录（内容就是 assets/CHANGELOG.md）
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -3765,7 +3767,31 @@ private fun GuideDialog(
                         "版本 $versionName",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            // ★无点击特效（用户 2026-12-06）：用 `pointerInput` 收点击，不走 clickable 的 ripple
+                            .pointerInput(Unit) {
+                                detectTapGestures {
+                                    // 已解锁就什么都不做（不给"还有别的"暗示）
+                                    if (!RerollSettings.expUnlocked(ctx)) {
+                                        verTaps++
+                                        when {
+                                            verTaps >= 15 -> {
+                                                RerollSettings.setExpUnlocked(ctx, true)
+                                                onUnlocked()
+                                                Toast.makeText(
+                                                    ctx,
+                                                    "实验功能已解锁：其他 → 实验",
+                                                    Toast.LENGTH_LONG,
+                                                ).show()
+                                            }
+                                            verTaps == 10 -> Toast.makeText(
+                                                ctx, "再点 5 次解锁实验功能", Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                    }
+                                }
+                            },
                     )
                     TextButton(onClick = onCheckUpdate) {
                         Text(if (hasNewVersion) "检查更新 •" else "检查更新")

@@ -556,6 +556,9 @@ object LogFile {
         }
     }.getOrDefault("")
 
+    /** 读文件尾（日志面板「点开某一局看原文」用）：只取尾部 [maxBytes]，避免几 MB 全读进内存 */
+    fun readTail(f: File, maxBytes: Int = 512 * 1024): String = readSlice(f, maxBytes, true)
+
     private fun sizeText(kb: Long): String = if (kb >= 1024) "%.1f MB".format(kb / 1024.0) else "$kb KB"
 
     /** 单局标题：`第 1 局 · 21:49`（刷开局/自检没有局号，用类型 + 日期） */
