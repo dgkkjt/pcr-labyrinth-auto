@@ -1266,15 +1266,19 @@ private fun StrategyTab() {
  *  · 子条件 1 可以独立开关，但总开关关着时就整块不出现（那时它没意义）；
  *  · 难度是下拉框 1~5、初值 5；阈值是滑块，区间是**基础值** 23000~27000、100 一档、初值 25000，
  *    界面上显示的是「基础值 × 难度倍率」（难度 1~5 → 1.0/1.2/1.4/1.7/2.0）。
+ *  · 子条件 1 下可再加一项 3 层 Boss 战前 S 检测（默认关）：S = 遗物数×2 + 角色数，
+ *    与上面的基础分不是同一量纲；只有条件 1 开着时才显示。
  *
- * 检测点只有一个：5 层 Boss 前的商店（节点 50701）购物之后 —— 5 层 Boss 的分数是固定的，
- * 过了那里分数基本不会再变，没必要等打完再判断。
+ * 检测点有两个：3 层商店（30601）→ 3 层 Boss（30701）按 S 值早撤；
+ * 5 层商店（50701）→ 5 层 Boss（50801）按基础分终判。
  */
 @Composable
 private fun ScoreChaseCard(context: Context) {
     var on by remember { mutableStateOf(RerollSettings.loadScoreChaseOn(context)) }
     var retreatOn by remember { mutableStateOf(RerollSettings.loadScoreChaseRetreatOn(context)) }
     var base by remember { mutableIntStateOf(RerollSettings.loadScoreChaseBase(context)) }
+    var area3SOn by remember { mutableStateOf(RerollSettings.loadScoreChaseArea3SOn(context)) }
+    var area3SMin by remember { mutableIntStateOf(RerollSettings.loadScoreChaseArea3SMin(context)) }
     // ★难度不在这里另设：直接用「刷开局」页选的那个难度（2026-11-01 用户）。
     //   实际运行时也是「基础值 × 该难度倍率」，两处各存一份只会打架。
     val diff = remember { RerollSettings.loadConfig(context).difficulty.coerceIn(1, 5) }
@@ -1352,6 +1356,55 @@ private fun ScoreChaseCard(context: Context) {
                         steps = (RerollSettings.SCORE_BASE_MAX - RerollSettings.SCORE_BASE_MIN) /
                             RerollSettings.SCORE_BASE_STEP - 1,
                     )
+                    HorizontalDivider(Modifier.padding(vertical = 2.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("3 层 Boss 战前 S 值检测", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                if (area3SOn) "S = 遗物数×2 + 角色数；低于阈值就撤退重开"
+                                else "已关闭：3 层不做 S 检测",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = area3SOn,
+                            onCheckedChange = {
+                                area3SOn = it
+                                RerollSettings.saveScoreChaseArea3SOn(context, it)
+                            },
+                        )
+                    }
+                    if (area3SOn) {
+                        Row(verticalAlignment = Alignment.Bottom) {
+                            Text(
+                                "S 阈值",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                "$area3SMin",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        Slider(
+                            value = area3SMin.toFloat(),
+                            onValueChange = { v ->
+                                val snapped = (v / RerollSettings.SCORE_S_STEP).roundToInt() *
+                                    RerollSettings.SCORE_S_STEP
+                                area3SMin = snapped.coerceIn(
+                                    RerollSettings.SCORE_S_MIN,
+                                    RerollSettings.SCORE_S_MAX,
+                                )
+                            },
+                            onValueChangeFinished = { RerollSettings.saveScoreChaseArea3SMin(context, area3SMin) },
+                            valueRange = RerollSettings.SCORE_S_MIN.toFloat()..
+                                RerollSettings.SCORE_S_MAX.toFloat(),
+                            steps = (RerollSettings.SCORE_S_MAX - RerollSettings.SCORE_S_MIN) /
+                                RerollSettings.SCORE_S_STEP - 1,
+                        )
+                    }
                 }
                 HorizontalDivider(Modifier.padding(vertical = 2.dp))
                 // ── 子条件 2（2026-11-03 用户需求）：按「遇到的事件 + 结算结果」判撤退 ──

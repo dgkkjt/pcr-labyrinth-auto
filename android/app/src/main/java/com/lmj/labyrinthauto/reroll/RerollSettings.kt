@@ -363,6 +363,11 @@ object RerollSettings {
     const val SCORE_BASE_MAX = 27000
     const val SCORE_BASE_STEP = 100
 
+    /** 3 层 Boss 战前 S 阈值区间与步进（S = 遗物数×2 + 角色数） */
+    const val SCORE_S_MIN = 40
+    const val SCORE_S_MAX = 70
+    const val SCORE_S_STEP = 1
+
     private val DIFF_MULT = floatArrayOf(1f, 1.2f, 1.4f, 1.7f, 2f)
 
     /** 难度倍率：1..5 → 1.0 / 1.2 / 1.4 / 1.7 / 2.0 */
@@ -424,6 +429,33 @@ object RerollSettings {
             .putInt("scoreChaseBase", base.coerceIn(SCORE_BASE_MIN, SCORE_BASE_MAX) / SCORE_BASE_STEP * SCORE_BASE_STEP)
             .apply()
     }
+
+    /** 条件 1 子项：3 层 Boss 战前 S 检测开关，默认关（不改变现有行为）。 */
+    fun loadScoreChaseArea3SOn(context: Context): Boolean =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("scoreChaseArea3SOn", false)
+
+    fun saveScoreChaseArea3SOn(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("scoreChaseArea3SOn", on)
+            .apply()
+    }
+
+    /** 条件 1 子项：3 层 Boss 战前 S 阈值（40~70，1 一档），默认 55。 */
+    fun loadScoreChaseArea3SMin(context: Context): Int =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getInt("scoreChaseArea3SMin", 55)
+            .coerceIn(SCORE_S_MIN, SCORE_S_MAX) / SCORE_S_STEP * SCORE_S_STEP
+
+    fun saveScoreChaseArea3SMin(context: Context, minimum: Int) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putInt("scoreChaseArea3SMin", minimum.coerceIn(SCORE_S_MIN, SCORE_S_MAX) / SCORE_S_STEP * SCORE_S_STEP)
+            .apply()
+    }
+
+    /** S = 遗物数×2 + 角色数 —— 3 层检测用，不掺未获得的节点固定分。 */
+    fun scoreSOf(unitCount: Int, relicCount: Int): Int = unitCount + 2 * relicCount
 
     // ── 子条件 2：按「遇到的事件 + 结果」判撤退（2026-11-03 用户需求，见 [EventRetreatRule]）──
     //   模式下拉框：无 / 断言模式 / 逻辑模式（逻辑模式见 [LogicRule]，节点结束时统一判定）。
