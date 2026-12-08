@@ -159,6 +159,8 @@ object AppState {
 
     fun setPageName(name: String?) {
         _pageName.value = name
+        // ★PC 快照的"业务推进"信号之一（页面变了 = 循环在动），见 RunTelemetry
+        runCatching { RunTelemetry.onPage(name) }
     }
 
     fun setFridaStatus(status: String) {
@@ -182,6 +184,8 @@ object AppState {
     fun addLog(line: String) {
         val stamped = "${timeFmt.format(Date())}  $line"
         _log.value = (_log.value + stamped).takeLast(LOG_CAP)
+        // ★带 seq 的日志环（PC 增量拉取用）；纯内存、无 IO，关掉 PC 连接也无副作用
+        runCatching { RunTelemetry.onLog(stamped) }
         runCatching { Log.i(TAG, stamped) }
         // ★落盘（2026-10-17 用户："把完整跑完的日志保存下来"）：内存上限 800 行、logcat 会被轮转，
         //   只有文件能留。这里只是**入队**（单线程写、每行 flush），几乎零开销，见 [LogFile]。

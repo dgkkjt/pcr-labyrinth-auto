@@ -11,6 +11,7 @@ import com.lmj.labyrinthauto.frida.AgentApi
 import com.lmj.labyrinthauto.frida.AgentBridge
 import com.lmj.labyrinthauto.frida.GameProcess
 import com.lmj.labyrinthauto.frida.RootShell
+import com.lmj.labyrinthauto.frida.strOrEmpty
 import com.lmj.labyrinthauto.input.Foreground
 import com.lmj.labyrinthauto.input.InputBackend
 import com.lmj.labyrinthauto.logic.Navigator
@@ -933,7 +934,7 @@ bossQuestByArea = j.bossQuestByArea,
                 if (dialogClosing) {
                     val c = AgentApi.labDlgClosing()
                     if (c != null) {
-                        closed = c.optBoolean("closing", false) || c.optString("top").isEmpty()
+                        closed = c.optBoolean("closing", false) || c.strOrEmpty("top").isEmpty()
                         // ★2026-11-09（诊断）：`Probe.diag` 会进 `⏱ probe` 轨迹日志 ——
                         //   用来确认「选人面板 DialogCommonFullSize」关闭时有没有比"顶框变空"
                         //   更早的可读信号（`proc`=isProcess / `st`=tween.mStarted / `f`=mFactor）。

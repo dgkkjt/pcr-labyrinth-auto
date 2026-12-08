@@ -49,6 +49,16 @@ class LmjApp : Application() {
             )
         }
         runCatching { LogFile.init(this) }
+        // ★PC 连接（2026-12-07）：本机 127.0.0.1 只读接口，默认开、可在「其他」页关闭。
+        //   必须放在 LogFile.init 之后（启动日志要能落盘）；启动失败只记日志，绝不影响跑批。
+        runCatching {
+            if (com.lmj.labyrinthauto.reroll.RerollSettings.loadControlServerOn(this)) {
+                com.lmj.labyrinthauto.core.ControlServer.start(
+                    this,
+                    com.lmj.labyrinthauto.reroll.RerollSettings.loadControlPort(this),
+                )
+            }
+        }
         // ★组队记录（2026-10-24）：每次编队一行 JSON → logs/team_runs.jsonl（PC 组队记录页可直接读）
         runCatching { TeamRunLog.init(this) }
         runCatching { OverlayWindow.init(this) }

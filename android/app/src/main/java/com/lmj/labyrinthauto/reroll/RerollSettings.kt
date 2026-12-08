@@ -457,6 +457,50 @@ object RerollSettings {
     /** S = 遗物数×2 + 角色数 —— 3 层检测用，不掺未获得的节点固定分。 */
     fun scoreSOf(unitCount: Int, relicCount: Int): Int = unitCount + 2 * relicCount
 
+    /**
+     * 条件 1 子项：**事件/商店结算完回到地图时按"理论上限"撤退**，默认关。
+     * 目标分用 5 层凹分阈值（`scoreChaseBase`，基础分口径），换算成 S 比较。
+     */
+    fun loadScoreChaseCeilingOn(context: Context): Boolean =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("scoreChaseCeilingOn", false)
+
+    fun saveScoreChaseCeilingOn(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("scoreChaseCeilingOn", on)
+            .apply()
+    }
+
+    // ── PC 连接（本机只读接口，2026-12-07）──
+    //   关掉 = 进程内不创建任何 socket，跑批行为与没有该功能完全一致（见 ControlServer）。
+
+    const val CONTROL_PORT_DEFAULT = 8799
+
+    /** 默认**开**（只绑 127.0.0.1，PC 需要 adb forward 才能访问）；关掉即完全不监听。 */
+    fun loadControlServerOn(context: Context): Boolean =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("controlServerOn", true)
+
+    fun saveControlServerOn(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("controlServerOn", on)
+            .apply()
+    }
+
+    fun loadControlPort(context: Context): Int {
+        val p = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getInt("controlPort", CONTROL_PORT_DEFAULT)
+        return if (p in 1024..65535) p else CONTROL_PORT_DEFAULT
+    }
+
+    fun saveControlPort(context: Context, port: Int) {
+        if (port !in 1024..65535) return
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putInt("controlPort", port)
+            .apply()
+    }
+
     // ── 子条件 2：按「遇到的事件 + 结果」判撤退（2026-11-03 用户需求，见 [EventRetreatRule]）──
     //   模式下拉框：无 / 断言模式 / 逻辑模式（逻辑模式见 [LogicRule]，节点结束时统一判定）。
     //   断言列表整份存成一段 JSON —— 条数不定（上限 30），拆成 N 个 key 反而难维护。

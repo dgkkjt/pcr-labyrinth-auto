@@ -24,6 +24,8 @@ import com.lmj.labyrinthauto.frida.AgentBridge
 import com.lmj.labyrinthauto.frida.FridaInjector
 import com.lmj.labyrinthauto.frida.GameProcess
 import com.lmj.labyrinthauto.frida.RootShell
+import com.lmj.labyrinthauto.frida.hasText
+import com.lmj.labyrinthauto.frida.strOrEmpty
 import com.lmj.labyrinthauto.input.Foreground
 import com.lmj.labyrinthauto.input.InputBackend
 import kotlinx.coroutines.delay
@@ -33,6 +35,46 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/** ★cs189：仅结算奖励页（labResultSeen + DialogCommonBig）单键"未就绪"最多等多少轮（每轮 ~1s）；
+ *  普通单键弹窗不走等待，保持 cs187c 行为。 */
+private const val SETTLE_ONE_WAIT_MAX = 12
+private const val SETTLE_ONE_DELIVER_MAX = 3
+
+/** ★cs194（用户 2026-12-08）：**重复投递**判定窗口 —— 同一颗单键按钮在这个间隔内又被投一次，
+ *  就先别投：按 [DLG_ONE_RECHECK_DELAY_MS] 延迟后复检，确认上次确实没生效才重投。 */
+private const val DLG_ONE_REDELIVER_GAP_MS = 1_500L
+
+/** ★cs194：疑似重复投递时，先延迟多久再重新检测（用户："应该稍微延迟点再检测一次"）。 */
+private const val DLG_ONE_RECHECK_DELAY_MS = 800L
+
+/** ★cs194：同一颗按钮连投多少次仍未生效 ⇒ 停止直调、交老路（防无限重投）。 */
+private const val DLG_ONE_DELIVER_MAX = 3
+
+/** ★cs196（用户 2026-12-08）：单键「还没显示」（`active=false`，入场动画中）最多等多少轮再落老路。
+ *  用户口径：这时候按钮坐标还在漂，走老路去点**风险大于收益**，而且那条遍历和动画并行、省不了时间
+ *  ⇒ 按"未就绪"等下一轮；只有连续这么多轮都不显示（≈2s）才认为页面异常、交老路。 */
+private const val DLG_ONE_ACTIVE_WAIT_MAX = 12
+
+/** ★cs200（用户 2026-12-08）：结算 3/4 屏**真实点击**时最多点几次。
+ *  用户："真实点击的话，就有个点没点到的问题了。我建议还是使用 tapandcheck" ⇒ 用状态判定兜住"没点中"。
+ *  ★2026-12-08 用户定：**最多 8 次**、每次点完探 [TBOX_PROBE] 拍（4 拍 ≈ 600ms）。 */
+private const val TBOX_LEAVE_RETRIES = 8
+
+/** ★cs200：结算 4 屏（获得物品窗）→ 地图，真实点击的次数上限（同上）。 */
+private const val BIG_LEAVE_RETRIES = 8
+
+/** ★cs200（用户 2026-12-08）：真实点击后**每下探 4 拍**再判"要不要重点"（每拍 ≈ probeMs 挡位）。 */
+private const val TBOX_PROBE = 4
+
+/** ★cs200：等下一屏出现的窗口（tapAndCheck 的阶段 2）。3 屏退场 + 4 屏入场实测 ~1~2s，
+ *  给 8s 足够宽松（只是上限，命中就立刻返回）。 */
+private const val SETTLE_TAIL_EXPECT_MS = 8_000L
+
+/** ★cs200（用户 2026-12-08 定的屏序）：结算 3 屏之后是 **4 屏 = `DialogCommonBig`**（获得物品窗）。
+ *  用户："3屏的except是4屏，4屏的except是labyrinth top啊，这个应该挺简单的。"
+ *  ⇒ 3 屏点击的 `expect` 就填它；4 屏的 `expect` 填空串（顶层没有对话框 = 回到地图）。 */
+private const val settleNextShell4 = "DialogCommonBig"
 
 /**
  * **迷宫内状态机（P5 骨架）** —— 形状逐条对应 PC 版 `pcr_auto.py` 的 `maze_loop`(5900)：
@@ -77,6 +119,19 @@ object MazeLoop {
     private const val NODE_BOSS_3F = 30701
     private const val NODE_SHOP_5F = 50701
     private const val NODE_BOSS_5F = 50801
+
+    // ★2026-12-07（用户口径）：**事件/商店结算完、回到地图**时按"理论上限"判撤退。
+    // 其余节点不算：角色/遗物节点收益完全固定，战斗节点只影响金币（见 ScoreCeiling）。
+    private const val BLOCK_EVENT = 5
+    private const val BLOCK_SHOP = 7
+
+    /**
+     * ★3 层 Boss 打完后的检查点 = 4 区入口节点。
+     *
+     * 30701 之后**没有地图**（结算页 → 换区动画），真正能点节点是自动切到 4 区、站在 40101 时。
+     * 3 层 Boss 这场战斗的金币与预算（85s / 1 队）可能差很多，正好在这里用 HUD 的真实余额重算一次。
+     */
+    private const val NODE_START_4F = 40101
 
     /** 遗物决策层（PC `RelicPick`）—— 每局 run 开始时按当前 assets 重建 */
     private lateinit var relicPick: RelicPick
@@ -308,6 +363,22 @@ object MazeLoop {
         appCtx = ctx.applicationContext          // ★给 [LabBtnStore]（按钮路径跨局回喂）用
         // ★「结算后点中心」是**本局**语义：每局开始先关（2026-10-22 用户：第二局开局选角色被误点）
         labResultSeen = false
+        // ★cs196b：结算后才需要"跳过空壳"，每局开始先关掉（防止上一局没走到局末）
+        runCatching { AgentApi.labDlgSkipHollow(false) }
+        // ★cs191：delegate 绑定记录每局重新记（否则第二局同款弹窗不会出现在 run 日志里）
+        dlgDelegateSaid = null
+        // ★cs194：重复投递闸门的记录每局清零
+        dlgOneLastShell = null
+        dlgOneLastBtn = null
+        dlgOneDeliverKey = null
+        dlgOneDeliverN = 0
+        // ★cs196：「还没显示」的等待计数每局清零
+        dlgOneActiveTop = null
+        dlgOneActiveN = 0
+        // ★cs197：结算尾部壳名告警去重每局清零
+        settleTailMissTop = null
+        // ★cs199：结算 4 屏点坐标计数每局清零
+        settleBigTapN = 0
         fxDumps = 0
         fxAt = 0L
         outTailNode = 0
@@ -392,6 +463,8 @@ object MazeLoop {
         stopReason = null                    // ★本局停手原因从头记（悬浮窗提示用）
         scoreChaseChecked = false            // ★凹分检测：每局重置（新局重新查一次）
         area3SChecked = false                // ★3 层 S 检测：每局重置
+        ceilingChecked.clear()               // ★理论上限撤退：每局重置（每个事件/商店节点重算）
+        ScoreCeiling.resetCache()            // ★上限模块的每局缓存（持有 40003 只查一次）
         pendingEventRetreat = null            // ★条件 2：上局命中的断言不能带到本局
         saidLogicMode2 = false
         eventRuleTracker = EventRetreatRule.Tracker()   // ★条件 2：断言进度每局从头算
@@ -485,6 +558,7 @@ object MazeLoop {
         shopBuyStep = 0; shopBuyAt = 0L
         shopDragCount = 0; shopDragTarget = null
         shopCoinBadKey = null; shopCoinBadAt = 0L
+        lastShopCoin = -1; lastShopDiscPct = 100; shopDiscKey = null
         shopRelicCtx = null
         SampleLog.reset()                        // ★本局随机信息采样：去重表清零（同一节点每局都可再记）
         ShopSampleLog.reset()                    // ★商店采样去重表：每局清零，否则 seen 跨局单调增长（文件有轮转、内存 set 没有）
@@ -719,6 +793,8 @@ object MazeLoop {
             //   判据 = agent `gameTick` 的 **`UnityEngine.Time.frameCount` 是否推进**：
             //     帧在涨 ⇒ 游戏主循环活着，页面再慢也**不是**卡死（别误杀正在等网络/动画的一局）；
             //     连续 [GAME_FRAME_STUCK_MS]=30s 不涨 ⇒ 游戏主循环被冻住 ⇒ 判定卡死 → 自愈重启。
+            //   ★2026-12-07：战斗内另有 `actFrame` 180s 逻辑看门狗（见 [pollBattleLogic]）——
+            //     渲染帧还在涨、但战斗逻辑不推进（UB/演出卡死）时，靠这条兜住。
             //   ★为什么不用"现场 tag 不变"：那分不清"页面慢"和"游戏冻住"（实测遗物页静置 363s 也可能只是
             //     我们 handler 没动作，而游戏帧一直在涨）。
             //   ★放在读 labStatus **之前**：游戏冻住时 labStatus 自己也会超时/返回 null，不能等它先返回。
@@ -1204,6 +1280,12 @@ object MazeLoop {
                 //   **不再点中心**，靠演出自己推进；其余结算后页面（Big 等）仍每轮点中心、每 3 轮真检测。
                 //   ★探针（cs128，见上方探针块）保持原样继续采集，为将来换直调用——与点中心是两件事。
                 //   关闭点见 [CenterTapGate.reset]：刷初始前 / 杀进程 / 本局开始与结束。
+                // ★★cs200（用户 2026-12-08）：**点中心保持原样 —— 离开 2 屏后到回 top 之前都点**。
+                //   用户原话："同时，离开2屏后，到达top之前，点击屏幕中心的效果还要保留。"
+                //   cs197 曾把它限制成"只在演出壳/3 屏上点"，这里撤回：点中心是**跳过演出**的手段，
+                //   且中心点 (640,360) 与底部按钮 (≈640,640) 不重合，不会误触按钮
+                //   （今天实测在空壳上点过 8 次，真正的伤害来自 `Hide()` 和直调，不是点中心）。
+                //   开启时机由 [CenterTapGate] 控制（过结算分数页后才开），这里不再额外限壳名。
                 if (CenterTapGate.isActive() && top.isNotEmpty()) {
                     // ★★2026-11-22 修复（用户实测"3/4 屏动画还是原速"）：**不要再排除 3/4 屏**。
                     //   cs125 只压了②屏滚分/宝箱参数，`DialogAnimationViewer`（演出壳）和
@@ -1217,6 +1299,19 @@ object MazeLoop {
                         delay(900)
                         continue
                     }
+                }
+                // ★★cs185（2026-12-08，issue IL146I 真正解点）：**宝箱开封结果页在 `dialog()` 之前先认**。
+                //   IL146I 现场（19:49:38~19:49:52）不是"没按钮"，是这页的 `dialog(top)` **读死 ≥6s**
+                //   （`agent 调用超时：dialog（6000ms 没回包）`），把单通道占死 ⇒ 紧跟的 `findTextIn`
+                //   也超时（6631ms）⇒ viewId 连续 3 次超时被判"疑似掉线" ⇒ 重注入 ⇒ 本局作废。
+                //   所以必须在 `tapDialogConfirm`（要 `dialog()`）**之前**用字段直取认出这页
+                //   （`PartsDialogLabyrinthTreasureBoxResult.closeButton@0xA8`，几 ms），命中就直调「关闭」，
+                //   完全不触碰那两趟重活。
+                //   ⚠不做"没命中就记住"的缓存：这页的零件/按钮是分帧建出来的，早一轮探空不代表不是它。
+                if (top.isNotEmpty() && tapDialogTreasureBox(input, tag, tries, top)) {
+                    idle = 0
+                    delay(900)
+                    continue
                 }
                 if (top.isNotEmpty() && dlgOpenMiss == top) {
                     // ★同一顶框上一轮已 dialog(top) open=false ⇒ 顶框不变结果不会变，
@@ -1301,6 +1396,11 @@ object MazeLoop {
                 }
                 resultDone = true                  // 见过结算页 ⇒ 本局结束（labStatus 空掉即收工）
                 labResultSeen = true               // ★其后弹出的奖励页才允许"点屏幕中央"兜底（见 0) 段）
+                // ★cs196b（用户 2026-12-08 实测）：结算页之后游戏会留一层**没初始化的 DialogCommon* 空壳**
+                //   压在真页上（宝箱开封结果那次是 Big 壳压在 FullSize 上），它的按钮 collider 还会吃掉点击
+                //   ⇒ 从这里起让 agent 的"最上层"跳过这种空壳（`partsDialog@0x120 == null`）。
+                //   只在这里打开：结算之前的页面从没出过这个问题，不扩大影响面。
+                runCatching { AgentApi.labDlgSkipHollow(true) }
                 handleLabResult(input, tag, tries)
                 idle = 0
                 delay(POLL_MS)
@@ -1425,6 +1525,15 @@ object MazeLoop {
 
     /** 帧计数轮询间隔（`gameTick` 是 T_FAST 导出，1s 一次足够；别每 100ms 去问） */
     private const val GAME_FRAME_POLL_MS = 1_000L
+
+    /**
+     * ★战斗逻辑帧（`gameTick.act`）连续这么久不涨 ⇒ 判定战斗逻辑卡死。
+     * 180s 比任何正常 UB/演出都长；命中后走现有杀进程→重登→重进迷宫链路。
+     */
+    private const val BATTLE_LOGIC_STUCK_MS = 180_000L
+
+    /** 逻辑帧停滞的预警日志（只打一次；到 180s 才动作） */
+    private const val BATTLE_LOGIC_WARN_MS = 60_000L
 
     // ★2026-11-16：滚几行固定 1.5（设置项已移除），按本节点"方向反复"次数逐次 -0.1。
 
@@ -2344,6 +2453,155 @@ object MazeLoop {
     /** ★同一顶框 `dialog(topCls)` 已查过一次 open=false 的缓存：顶框不变就不再重复查
      *  （低配机器上回退遍历 DialogArea 要 0.5~2.2s/次，2026-10-19 用户日志：一局 86 次 slow） */
     private var dlgOpenMiss: String? = null
+
+    /** ★单键直调没走通时的去重 key（顶框+原因），见 [tapDialogConfirm] 的 cs185 块 */
+    private var dlgOneMissTop: String? = null
+
+    /** ★cs189：仅结算奖励页使用（labResultSeen + DialogCommonBig）。同一顶框连续"未就绪"轮数；
+     *  超过 [SETTLE_ONE_WAIT_MAX] 轮才放弃直调、退回老路。普通单键弹窗不读这些字段。 */
+    private var settleOneWaitTop: String? = null
+    private var settleOneWaitN = 0
+
+    /** ★cs189：仅结算奖励页使用。`ex=0x0` 只说明回调执行没抛异常，**不等于页面关了**。
+     *  连续 [SETTLE_ONE_DELIVER_MAX] 次同一顶框投递后页面没变 ⇒ 停止投递、交老路。 */
+    private var settleOneDeliverSig: String? = null
+    private var settleOneDeliverN = 0
+
+    /** ★cs191：已经记过 delegate 绑定的弹窗（顶框+方法），同一个只记一次，避免刷屏 */
+    private var dlgDelegateSaid: String? = null
+
+    /**
+     * ★cs191：把「这颗单键按钮绑了哪个方法」**自动记进 run 日志**。
+     *
+     * 目的：以后遇到新弹窗**不用再人工探测绑定关系** —— 日志里直接就有
+     * `顶框 / 按钮 / delegate 方法@目标类 / 实际走的路`，照着加规则即可。
+     *
+     * 同一个（顶框+方法+目标）只记一次（一局里同一个弹窗会反复被读到）。
+     */
+    private fun noteDlgDelegate(top: String, ob: JSONObject) {
+        val dg = ob.optJSONObject("delegate") ?: return
+        val items = dg.optJSONArray("items") ?: return
+        if (items.length() <= 0) return
+        val it0 = items.optJSONObject(0) ?: return
+        val method = it0.strOrEmpty("method")
+        val target = it0.strOrEmpty("target")
+        val cls = it0.strOrEmpty("cls")
+        val key = "$top|$method|$target"
+        if (dlgDelegateSaid == key) return
+        dlgDelegateSaid = key
+        val extra = if (items.length() > 1) "（+${items.length() - 1} 条）" else ""
+        AppState.addLog(
+            "… 弹窗绑定（顶框=$top）：单键「${ob.strOrEmpty("which")}」→ $method@$target" +
+                "［$cls$extra］，本次走 ${ob.strOrEmpty("how").ifEmpty { "（未投递）" }}",
+        )
+    }
+
+    /** ★cs194：最近一次「通用单键弹窗投递」的记录（跨 handler 共享），用来识别**重复投递**。 */
+    private var dlgOneLastShell: String? = null
+
+    /** ★cs194：上次投的那颗按钮的组件指针；空 = 不知道（专用 handler 走路径直调，拿不到指针）。 */
+    private var dlgOneLastBtn: String? = null
+
+    /** ★cs194：上次投递的时刻（[SystemClock.elapsedRealtime]）。 */
+    private var dlgOneLastAt = 0L
+
+    /** ★cs194：投递计数 key = `顶框|按钮指针` —— 换了按钮实例（换屏）就重新计数。 */
+    private var dlgOneDeliverKey: String? = null
+
+    /** ★cs194：同一颗按钮连续投递次数（超过 [DLG_ONE_DELIVER_MAX] 就交老路）。 */
+    private var dlgOneDeliverN = 0
+
+    /** ★cs196：单键「还没显示」的连续轮数（按顶框计）。超过 [DLG_ONE_ACTIVE_WAIT_MAX] 才落老路。 */
+    private var dlgOneActiveTop: String? = null
+    private var dlgOneActiveN = 0
+
+    /** ★cs197：结算尾部「壳名对不上」的告警去重（按壳名，避免每轮刷一行）。 */
+    private var settleTailMissTop: String? = null
+
+    /** ★cs199：结算 4 屏「点坐标」的次数（每局清零，只用于日志降噪）。 */
+    private var settleBigTapN = 0
+
+    /** ★cs194：重复投递闸门的判定结果。 */
+    private enum class DlgOneGate {
+        /** 正常投递。 */
+        PROCEED,
+
+        /** 上一次投递已生效 ⇒ 这一轮**不要**再投，等下一轮。 */
+        WAIT,
+
+        /** 同一颗按钮连投多次仍没生效 ⇒ 跳过直调、交老路。 */
+        FALLBACK,
+    }
+
+    /**
+     * ★cs194（用户 2026-12-08）：**重复投递闸门** —— 投之前先确认上一次到底生效没有。
+     *
+     * 现场（2026-12-08 session_140004，4 次）：事件战专用 handler 已经把
+     * `DialogCommonMiddle` 关掉了（14:03:31.173），主循环的通用单键路径 350ms 后又对
+     * **同一个壳**再投一次 ⇒ delegate 读到的是**正在退场**的壳（目标失效）、老路
+     * component press 还抛了托管异常（ex=0x76386fafcbb0）⇒ 一次多余且带异常的投递。
+     *
+     * 用户口径：「重复投递是有问题的，如果是一两秒内，应该稍微延迟点再检测一次，
+     * 确认 delegate 找到的途径投递失败了，才需要重投。」
+     *
+     * ⇒ 本闸门的做法（用 [AgentApi.labDlgOneButton] 的 press=false **只读**探针，不投递）：
+     *   1. 距上次投同一个壳不到 [DLG_ONE_REDELIVER_GAP_MS] ⇒ 疑似重复投递；
+     *   2. 只读探针拿当前那颗按钮的指针：
+     *      · 和上次**不是同一颗** ⇒ 换屏了，不是重复投递 ⇒ 正常投；
+     *      · 是同一颗（或上次不知道是哪颗）⇒ 延迟 [DLG_ONE_RECHECK_DELAY_MS] 再探一次：
+     *          – 按钮已换 / 已收 / 读不到 ⇒ 上次生效了 ⇒ **不投**（等下一轮）；
+     *          – 按钮还在 ⇒ 上次确实没生效 ⇒ 允许重投（连投上限 [DLG_ONE_DELIVER_MAX]）。
+     */
+    private suspend fun dlgOneDeliverGate(shell: String): DlgOneGate {
+        val now = SystemClock.elapsedRealtime()
+        if (dlgOneLastShell != shell) return DlgOneGate.PROCEED
+        if (now - dlgOneLastAt >= DLG_ONE_REDELIVER_GAP_MS) return DlgOneGate.PROCEED
+        val probe = runCatching { AgentApi.labDlgOneButton(press = false) }.getOrNull()
+        if (probe == null) return DlgOneGate.PROCEED        // 读不到 ⇒ 按"不是重复"走（下面有 null 回包兜底）
+        val curBtn = probe.strOrEmpty("btnPtr")
+        if (curBtn.isEmpty()) return DlgOneGate.PROCEED     // 这壳压根没有单键 ⇒ 不是重复
+        val lastBtn = dlgOneLastBtn.orEmpty()
+        if (lastBtn.isNotEmpty() && curBtn != lastBtn) return DlgOneGate.PROCEED  // 换了一颗 ⇒ 换屏了
+        delay(DLG_ONE_RECHECK_DELAY_MS)
+        val again = runCatching { AgentApi.labDlgOneButton(press = false) }.getOrNull()
+        val againBtn = again?.strOrEmpty("btnPtr").orEmpty()
+        val gone = again == null || !again.optBoolean("found") || againBtn.isEmpty() || againBtn != curBtn
+        if (gone) {
+            AppState.addLog(
+                "… 对话框（顶框=$shell）：${DLG_ONE_RECHECK_DELAY_MS}ms 前刚投过，复检发现按钮已换/已收" +
+                    " ⇒ 不重复投递",
+            )
+            dlgOneLastShell = null
+            dlgOneLastBtn = null
+            dlgOneDeliverKey = null
+            return DlgOneGate.WAIT
+        }
+        val key = "$shell|$curBtn"
+        if (dlgOneDeliverKey == key && dlgOneDeliverN >= DLG_ONE_DELIVER_MAX) {
+            AppState.addLog(
+                "[!] 对话框（顶框=$shell）：同一颗按钮已连投 $dlgOneDeliverN 次仍未生效 → 交老路",
+            )
+            return DlgOneGate.FALLBACK
+        }
+        AppState.addLog(
+            "… 对话框（顶框=$shell）：${DLG_ONE_RECHECK_DELAY_MS}ms 前投过，复检发现按钮还在（没生效）→ 允许重投",
+        )
+        return DlgOneGate.PROCEED
+    }
+
+    /**
+     * ★cs194：记一次「通用单键弹窗投递」，供 [dlgOneDeliverGate] 识别重复投递。
+     *
+     * @param btnPtr 按钮组件指针；专用 handler 走路径直调拿不到 ⇒ 传空串（闸门退化成"壳级"判定）
+     */
+    private fun noteDlgOneDelivery(shell: String, btnPtr: String) {
+        val key = "$shell|$btnPtr"
+        if (dlgOneDeliverKey != key) { dlgOneDeliverKey = key; dlgOneDeliverN = 0 }
+        dlgOneDeliverN++
+        dlgOneLastShell = shell
+        dlgOneLastBtn = btnPtr
+        dlgOneLastAt = SystemClock.elapsedRealtime()
+    }
     @Volatile
     var retreatRequested = false
 
@@ -2360,6 +2618,16 @@ object MazeLoop {
 
     /** ★凹分模式·条件 1 子项：3F S 检测本局是否已判过（独立于 5F，别互相吃掉） */
     private var area3SChecked = false
+
+    /**
+     * ★2026-12-07（用户口径）：**事件/商店节点结算完、回到地图**时算一次本局理论上限，
+     * 低于 5 层目标分就撤退。按 blockId 记，每节点只算一次（读失败的节点不再反复重试，
+     * 免得每 150ms 打三组 RPC）。
+     *
+     * 为什么只在事件/商店后算：角色/遗物节点收益完全固定（+3 角色 / +1 遗物），
+     * 战斗节点只影响金币，算了也几乎不改变结论。
+     */
+    private val ceilingChecked = HashSet<Int>()
 
     /**
      * ★凹分模式·条件 2：**已经命中断言、等回到地图再撤**（2026-11-03 用户需求）。
@@ -2860,6 +3128,13 @@ object MazeLoop {
     /** "帧不涨"的提示是否已打过（避免刷屏；帧恢复后重置） */
     private var frameSaidStale = false
 
+    /** ★战斗逻辑帧：上次看到的 act（-1 = 还没建立基线） */
+    private var battleActLast = -1L
+    /** ★战斗逻辑帧：上次 act 变化的时刻（0 = 当前不在可判定的战斗内） */
+    private var battleActAt = 0L
+    /** ★战斗逻辑帧：60s 预警是否已打过（act 恢复后重置） */
+    private var battleActWarned = false
+
     /** PC 版 `_bump`(1124)：记一次"同一界面"的尝试，返回累计次数 */
     private fun bump(tries: MutableMap<String, Int>, tag: String): Int {
         val n = (tries[tag] ?: 0) + 1
@@ -3167,7 +3442,7 @@ object MazeLoop {
             ev?.optJSONArray("cards")?.optJSONObject(i)
         }.filter { c ->
             // ★"有内容的卡"：文案非空（空槽全空）+ 有按钮坐标
-            (c.optString("comment").isNotEmpty() || c.optString("result").isNotEmpty()) &&
+            (c.strOrEmpty("comment").isNotEmpty() || c.strOrEmpty("result").isNotEmpty()) &&
                 (c.opt("btnX") as? Number) != null && (c.opt("btnY") as? Number) != null
         }.sortedBy { (it.opt("btnX") as? Number)?.toInt() ?: 0 }
 
@@ -3990,6 +4265,14 @@ object MazeLoop {
     private var shopCoinBadKey: String? = null
     private var shopCoinBadAt = 0L
 
+    /**
+     * ★**分数上限**用（2026-12-07）：出店后地图页读不到金币，只能在商店里记住最后一次余额；
+     * 折扣同理（货架上的随机印记价格 ÷ 1200，见 [ShopPlan.discPercent]），每店只取第一次（未买光时最准）。
+     */
+    private var lastShopCoin = -1
+    private var lastShopDiscPct = 100
+    private var shopDiscKey: String? = null
+
     /** ★本店是否已经买过东西（买过之后金币 0 是正常值，不再当"读失败"重读；换店清零） */
     private var shopBought = false
 
@@ -4170,6 +4453,8 @@ object MazeLoop {
             AppState.addLog(
                 "商店读取：来源=$src 耗时=${sh.optLong("ms")}ms" +
                     "（walk=${sh.optLong("msWalk")}ms）" +
+                    // ★cs195：金币来源（UserData.AlphaRupee=权威 / label=标签兜底），到账判据靠它
+                    "｜金币=${sh.strOrEmpty("coin")}（${sh.strOrEmpty("coinHow").ifEmpty { "?" }}）" +
                     if (src == "scan") {
                         "（⚠全堆扫描，本不该出现；DialogArea 未命中：${sh.optString("dlgMiss").take(200)}）"
                     } else "",
@@ -4243,6 +4528,14 @@ object MazeLoop {
         } else {
             shopCoinBadKey = null
             shopCoinBadAt = 0L
+        }
+        // ★分数上限（2026-12-07）：出店后读不到金币，这里记住最后一次余额；
+        //   折扣每店只取第一次（买光随机印记后 discOf 会失效）。
+        if (coinRead != null) lastShopCoin = coinRead
+        if (shopDiscKey != rkey) {
+            shopDiscKey = rkey
+            // 用"每件自己的基准价"反推（比只看第一个随机印记稳；见 ShopPlan.discPercentExact）
+            lastShopDiscPct = shopPlan.discPercentExact(sh)
         }
         // ★同级遗物序的上下文（2026-10-22）：敌人情况（3 区 Boss 是否毒液）+ 当前遗物 + 待选遗物，
         //   统一交给 [RelicPick.sortSameStar]（三选一那边用同一个函数）。
@@ -4917,31 +5210,58 @@ object MazeLoop {
     }
 
     /**
-     * ★A 方案（2026-11-11 用户）：买完在**链内**确认"这件真的标成已售"。
+     * ★cs195（用户 2026-12-08）：这笔到底成交没有 —— **先看金币**，货架 `isSold` 只作兜底。
      *
-     * 关键时序（用户 P5 截图）：购买完毕/角色加入弹窗还盖着时，**下面的商店货架不会变**；
-     *   只有所有弹窗关闭、真正回到商店页后才重绘 ⇒ 必须在 `drainShopReceipts` 返回后调用。
-     * 只读 `labShopItems`（3~5ms/次），每 120ms 一次，最多 [SHOP_ANIM_SOLD_WAIT_MS]。
-     * @return true = 该 rewardId 已 `isSold`（买到且货架已更新）；false = 超时没变（交回主循环核对）
+     * 为什么改（2026-12-08 14:42 那次 205 掉线回标题）：原来只等货架 `isSold`
+     * （[SHOP_ANIM_SOLD_WAIT_MS]，120ms 一拍）。但「购买完毕/角色加入」还盖着时下面的货架
+     * **不重绘**，这笔又恰好缺了「角色加入」这步 ⇒ 1200ms 没等到已售 ⇒ 判"没到账" ⇒
+     * 主循环重投同一件 ⇒ 重复提交（用户确认这就是 205 的原因）。
+     * 金币则是**扣款当场就变**（权威值 `UserData.AlphaRupee`，见 cs195 agent 侧），
+     * 所以它应该是最早、最可信的成交证据；`isSold` 保留给"不扣金币 / 读不到金币"的场合。
+     *
+     * @return true = 已成交（金币少了该件价 或 该 rewardId 已标已售）
      */
-    private suspend fun confirmSold(rid: String): Boolean {
-        if (rid.isEmpty()) return true
+    private suspend fun confirmBought(): Boolean {
+        val rid = shopPendRid ?: ""
+        val price = shopPendPrice
+        val coinBefore = shopPendCoinBefore
+        // 没有任何可判的证据（没有 rewardId、也没有"点击前金币/价格"）⇒ 保持旧行为，不判失败
+        if (rid.isEmpty() && (price <= 0 || coinBefore <= 0)) return true
         val t0 = SystemClock.elapsedRealtime()
-        while (SystemClock.elapsedRealtime() - t0 < SHOP_ANIM_SOLD_WAIT_MS) {
-            val arr = runCatching { AgentApi.labShopItems() }.getOrNull()?.optJSONArray("items")
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    if (o.optString("rewardId") != rid) continue
-                    if (Py.truthy(o.opt("isSold"))) {
-                        AppState.addLog("商店：确认已售 $rid（+${SystemClock.elapsedRealtime() - t0}ms）")
-                        return true
+        var lastCoin: Int? = null
+        do {
+            // ① 金币（权威值）：买完立刻少 —— 第一拍就查，不等 120ms
+            val u = runCatching { AgentApi.labLabyrinthCoin() }.getOrNull()
+            val c = if (u?.optBoolean("ok") == true) u.optInt("coin", -1).takeIf { it >= 0 } else null
+            lastCoin = c
+            if (c != null && price > 0 && coinBefore > 0 && coinBefore - c >= price) {
+                AppState.addLog(
+                    "商店：确认成交（金币 $coinBefore→$c，少了 ${coinBefore - c} ≥ 价 $price，" +
+                        "+${SystemClock.elapsedRealtime() - t0}ms）",
+                )
+                return true
+            }
+            // ② 货架已售（兜底：金币读不到 / 这类商品不扣金币）
+            if (rid.isNotEmpty()) {
+                val arr = runCatching { AgentApi.labShopItems() }.getOrNull()?.optJSONArray("items")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        if (o.optString("rewardId") != rid) continue
+                        if (Py.truthy(o.opt("isSold"))) {
+                            AppState.addLog("商店：确认已售 $rid（+${SystemClock.elapsedRealtime() - t0}ms）")
+                            return true
+                        }
                     }
                 }
             }
+            if (SystemClock.elapsedRealtime() - t0 >= SHOP_ANIM_SOLD_WAIT_MS) break
             delay(120)
-        }
-        AppState.addLog("[!] 商店：${SHOP_ANIM_SOLD_WAIT_MS}ms 内没等到 $rid 标成已售 → 交回主循环核对")
+        } while (true)
+        AppState.addLog(
+            "[!] 商店：${SHOP_ANIM_SOLD_WAIT_MS}ms 内金币没少（$coinBefore→${lastCoin ?: "读不到"}）、" +
+                "货架也没标已售（$rid）→ 交回主循环核对",
+        )
         return false
     }
 
@@ -5079,11 +5399,14 @@ object MazeLoop {
         //   （否则遗物 need=1 会把同一个框数两次、真正的「收到角色」又被跳过）。
         if (expectReceipts) {
             // ★到账链按框类型推进（购买完毕 / 角色加入），不计数；
-            //   最后仍以 `isSold` 为硬证据，避免"看到商店就认为完成"。
+            //   最后仍要一条硬证据，避免"看到商店就认为完成"。
             val drained = drainShopReceipts(input, isMark, confirmPtr)
-            val sold = confirmSold(shopPendRid ?: "")
-            if (!sold) {
-                AppState.addLog("[!] 商店：到账链没走完（框全点=$drained）且货架没标已售 → 交回主循环核对")
+            // ★cs195（用户 2026-12-08）：硬证据改成「**金币先、货架兜底**」（见 [confirmBought]）——
+            //   金币是扣款当场就变的权威值；只等 isSold 会在"到账框还盖着、货架不重绘"时
+            //   误判"没到账" ⇒ 主循环重投同一件 ⇒ 重复提交。
+            val bought = confirmBought()
+            if (!bought) {
+                AppState.addLog("[!] 商店：到账链没走完（框全点=$drained）且金币没少、货架也没标已售 → 交回主循环核对")
                 return false
             }
             return true
@@ -5953,6 +6276,16 @@ object MazeLoop {
                 " + 遗物 $relicCount×${RerollSettings.SCORE_PER_RELIC}" +
                 " + 固定 ${RerollSettings.LAB_FIXED_BASE_SCORE} = 基础分 $base（阈值 $line）",
         )
+        runCatching {
+            // 5 层口径是基础分，换算回 S 才能和上限比较：(base - 固定) / 100
+            val lineS = (line - RerollSettings.LAB_FIXED_BASE_SCORE) / 100.0
+            com.lmj.labyrinthauto.core.RunTelemetry.onMazeCounts(
+                unitCount, relicCount, RerollSettings.scoreSOf(unitCount, relicCount), lineS.toInt(),
+            )
+            ScoreCeiling.logCheckpoint(
+                "5层商店后", unitCount, relicCount, lineS, lastShopCoin, lastShopDiscPct,
+            )
+        }
         if (base >= line) {
             AppState.addLog("凹分检测：$base ≥ $line → 分数够，继续打 5 层 Boss")
             return false
@@ -5987,12 +6320,81 @@ object MazeLoop {
         }
         val s = RerollSettings.scoreSOf(unitCount, relicCount)
         val line = RerollSettings.loadScoreChaseArea3SMin(ctx)
+        runCatching {
+            com.lmj.labyrinthauto.core.RunTelemetry.onMazeCounts(unitCount, relicCount, s, line)
+        }
+        // ★分数上限（2026-12-07）：只记录不打（本版不参与撤退判定）
+        runCatching {
+            ScoreCeiling.logCheckpoint(
+                "3层商店后", unitCount, relicCount, line.toDouble(), lastShopCoin, lastShopDiscPct,
+            )
+        }
         AppState.addLog("3层商店后 S 检测：角色 $unitCount + 遗物 $relicCount×2 = S $s（阈值 $line）")
         if (s >= line) {
             AppState.addLog("3层商店后 S 检测：$s ≥ $line → 继续打 3 层 Boss")
             return false
         }
         MazeRetreat.request(input, ctx, MazeRetreat.Reason.SCORE_LOW, "3层商店后 S $s < $line")
+        return true
+    }
+
+    /** 地图面板里某节点的 blockType（用 Route 缓存的全图；找不到 = -1） */
+    private fun panelTypeOf(blockId: Int): Int {
+        for (p in Route.cachedPanels()) {
+            if ((p.opt("blockId") as? Number)?.toInt() == blockId) {
+                return (p.opt("blockType") as? Number)?.toInt() ?: -1
+            }
+        }
+        return -1
+    }
+
+    private fun fmt1(v: Double): String = "%.1f".format(v)
+
+    /**
+     * ★2026-12-07（用户口径）：**事件/商店节点结算完、回到地图**时，
+     * 算一次「当前 S + 后续最好情况」的理论上限，低于设定分数就撤退。
+     *
+     * 目标分 = 5 层凹分阈值（`scoreChaseBase`，基础分口径）换算成 S：
+     * `S_target = (base − 15200) / 100`。
+     *
+     * 只在事件/商店后判：这两类节点结算前结果未知（事件随 S/金币、商店随钱与折扣），
+     * 结算后信息最全；角色/遗物节点收益固定、战斗只影响金币，算了也不改结论。
+     * **例外**：3 层 Boss（30701）打完、切到 4 区站在 40101 时也判一次 —— 那场战斗的金币
+     * 与预算可能差很多，而 30701 之后没有地图，40101 是第一个能点节点的位置。
+     * 每个 blockId 只算一次（读失败也不重试，免得每 150ms 打三组 RPC）。
+     */
+    private suspend fun ceilingGate(input: InputBackend, cur: Int): Boolean {
+        val ctx = appCtx ?: return false
+        if (!RerollSettings.loadScoreChaseOn(ctx)) return false
+        if (!RerollSettings.loadScoreChaseRetreatOn(ctx)) return false
+        if (!RerollSettings.loadScoreChaseCeilingOn(ctx)) return false
+        if (cur <= 0 || cur in ceilingChecked) return false
+        val type = panelTypeOf(cur)
+        val afterBoss3 = cur == NODE_START_4F
+        if (!afterBoss3 && type != BLOCK_EVENT && type != BLOCK_SHOP) return false
+        val targetBase = RerollSettings.loadScoreChaseBase(ctx)
+        if (targetBase <= 0) return false
+        ceilingChecked.add(cur)
+
+        val (u, r) = scoreCounts()
+        if (u < 0 || r < 0) {
+            AppState.addLog("[上限] 节点 B$cur：读不到角色/遗物数（$u/$r）→ 本次不判")
+            return false
+        }
+        val targetS = (targetBase - RerollSettings.LAB_FIXED_BASE_SCORE).toDouble() /
+            RerollSettings.SCORE_PER_UNIT
+        val tag = when {
+            afterBoss3 -> "3层Boss后(4区开局)"
+            type == BLOCK_EVENT -> "事件后"
+            else -> "商店后"
+        }
+        val res = ScoreCeiling.logCheckpoint(
+            tag, u, r, targetS, lastShopCoin, lastShopDiscPct,
+        ) ?: return false
+        if (res.max + 1e-9 >= targetS) return false
+        val why = "理论上限 ${fmt1(res.max)} < 目标 ${fmt1(targetS)}（base $targetBase）"
+        AppState.addLog("上限撤退：$why｜节点 B$cur（$tag）")
+        MazeRetreat.request(input, ctx, MazeRetreat.Reason.SCORE_LOW, why)
         return true
     }
 
@@ -6062,6 +6464,9 @@ object MazeLoop {
         var rt = ""
         val area = (st.opt("area") as? Number)?.toInt() ?: -1
         val cur = (st.opt("blockId") as? Number)?.toInt() ?: -1
+        // ★2026-12-07（用户口径）：事件/商店结算完、回到地图（已有可点节点 ⇒ 奖励确实结算了）
+        //   → 按"理论上限"判一次是否该撤（见 [ceilingGate]）。
+        if (cur > 0 && nodes.any { Route.nodeClickable(it) } && ceilingGate(input, cur)) return true
         // ★把刷开局算好的**本区路线**一起传下去（2026-10-17 复盘发现）：移动分支原来不传
         //   `savedRoute` ⇒ 只有区 1（开局那次调用了带 savedRoute 的版本）用上预计算路线，
         //   区 2~5 全部打「现算 DP」（日志实证：area2/3/4 都是"现算 DP" ✗，与开局那句
@@ -9755,7 +10160,7 @@ object MazeLoop {
         //   cs158 实测：地图视图上的 DefineData 指针换局后会变旧 ⇒ 现在优先走单例 Instance）。
         runCatching {
             val z = AgentApi.obj("labSelDelayZero", emptyList<Any?>(), timeoutMs = 3_000L)
-            if (z != null && z.optString("err").isEmpty() && selPreLogN < 12) {
+            if (z != null && z.strOrEmpty("err").isEmpty() && selPreLogN < 12) {
                 selPreLogN++
                 AppState.addLog("… 选卡间隔预清 → ${z.opt("via")}（wrote=${z.optBoolean("wrote")}）")
             }
@@ -10604,6 +11009,9 @@ object MazeLoop {
         battleDeadReadAt = 0L
         battleCoverAt = 0L
         battleDeadSaid = false
+        battleActLast = -1L
+        battleActAt = 0L
+        battleActWarned = false
     }
 
     /**
@@ -10906,33 +11314,98 @@ object MazeLoop {
         if (now - framePollAt < GAME_FRAME_POLL_MS) return null
         framePollAt = now
         val t = AgentApi.gameTick()
+        // ★PC 快照（2026-12-07）：这一轮本来就读了 tick，顺手记一份，不额外发请求
+        runCatching { com.lmj.labyrinthauto.core.RunTelemetry.onGameTick(t) }
         val f = (t?.opt("frame") as? Number)?.toLong() ?: -1L
+        val logicWhy = pollBattleLogic(now, t)
         if (f >= 0 && f != frameLast) {
             // 帧在涨 ⇒ 游戏活着（页面再慢也不动它）
             frameLast = f
             frameAdvanceAt = now
             frameSaidStale = false
-            return null
-        }
-        // 帧没涨 / 读不到 ⇒ 计时（首次只建立基线）
-        if (frameAdvanceAt == 0L) {
-            frameAdvanceAt = now
-            return null
-        }
-        val stale = now - frameAdvanceAt
-        val limit = if (f >= 0) GAME_FRAME_STUCK_MS else GAME_FRAME_UNREADABLE_MS
-        if (stale < limit) {
-            if (!frameSaidStale && stale >= 10_000L) {
-                frameSaidStale = true
-                AppState.addLog(
-                    if (f >= 0) "… 游戏帧计数已 ${stale / 1000}s 不涨（frame 卡在 $frameLast）→ 继续观察"
-                    else "… 游戏帧计数读不到已 ${stale / 1000}s（agent 还连着）→ 继续观察",
-                )
+        } else {
+            // 帧没涨 / 读不到 ⇒ 计时（首次只建立基线）
+            if (frameAdvanceAt == 0L) {
+                frameAdvanceAt = now
+            } else {
+                val stale = now - frameAdvanceAt
+                val limit = if (f >= 0) GAME_FRAME_STUCK_MS else GAME_FRAME_UNREADABLE_MS
+                if (stale < limit) {
+                    if (!frameSaidStale && stale >= 10_000L) {
+                        frameSaidStale = true
+                        AppState.addLog(
+                            if (f >= 0) "… 游戏帧计数已 ${stale / 1000}s 不涨（frame 卡在 $frameLast）→ 继续观察"
+                            else "… 游戏帧计数读不到已 ${stale / 1000}s（agent 还连着）→ 继续观察",
+                        )
+                    }
+                } else {
+                    return if (f >= 0) "游戏帧计数连续 ${stale / 1000}s 不涨（frame 卡在 $frameLast，游戏主循环冻住）"
+                    else "游戏帧计数连续 ${stale / 1000}s 读不到（agent 还连着 ⇒ 游戏多半已冻死）"
+                }
             }
+        }
+        return logicWhy
+    }
+
+    /**
+     * ★战斗逻辑帧看门狗（2026-12-07）：只看 `act` 是否推进，不看墙钟总时长。
+     *
+     * 只在 `inBattle && resultEnable == false && timeScale > 0` 时生效：
+     *  - act 变了 ⇒ 战斗逻辑在走，重置计时；
+     *  - act 连续 60s 不涨 ⇒ 打一次预警（不动作）；
+     *  - act 连续 180s 不涨 ⇒ 返回卡死原因，交给现有杀进程/重进迷宫链路。
+     * act 读不到 / 不在战斗 / 已结算 / 暂停(timeScale<=0) 一律不判定，避免误杀。
+     */
+    private fun pollBattleLogic(now: Long, t: JSONObject?): String? {
+        if (t == null) {
+            battleActLast = -1L
+            battleActAt = 0L
+            battleActWarned = false
             return null
         }
-        return if (f >= 0) "游戏帧计数连续 ${stale / 1000}s 不涨（frame 卡在 $frameLast，游戏主循环冻住）"
-        else "游戏帧计数连续 ${stale / 1000}s 读不到（agent 还连着 ⇒ 游戏多半已冻死）"
+        val inBattle = t.optBoolean("inBattle", false)
+        val resultEnable = if (t.has("resultEnable") && !t.isNull("resultEnable")) {
+            t.optBoolean("resultEnable", false)
+        } else {
+            null
+        }
+        val ts = (t.opt("ts") as? Number)?.toDouble() ?: -1.0
+        if (!inBattle || resultEnable != false || ts <= 0.0) {
+            battleActLast = -1L
+            battleActAt = 0L
+            battleActWarned = false
+            return null
+        }
+        val act = (t.opt("act") as? Number)?.toLong() ?: -1L
+        if (act < 0) {
+            battleActLast = -1L
+            battleActAt = 0L
+            battleActWarned = false
+            return null
+        }
+        if (battleActLast < 0L || act != battleActLast) {
+            battleActLast = act
+            battleActAt = now
+            battleActWarned = false
+            return null
+        }
+        if (battleActAt == 0L) {
+            battleActAt = now
+            return null
+        }
+        val stale = now - battleActAt
+        val dec = (t.opt("dec") as? Number)?.toLong() ?: -1L
+        val rest = (t.opt("rest") as? Number)?.toDouble() ?: -1.0
+        val gs = (t.opt("gameState") as? Number)?.toInt() ?: -1
+        if (stale >= BATTLE_LOGIC_WARN_MS && !battleActWarned) {
+            battleActWarned = true
+            AppState.addLog(
+                "… 战斗逻辑帧已 ${stale / 1000}s 不涨（act=$act dec=$dec rest=$rest gs=$gs）" +
+                    " → 继续观察到 ${BATTLE_LOGIC_STUCK_MS / 1000}s",
+            )
+        }
+        if (stale < BATTLE_LOGIC_STUCK_MS) return null
+        return "战斗逻辑帧连续 ${stale / 1000}s 不涨（act=$act dec=$dec rest=$rest gs=$gs，判定战斗逻辑卡死）"
     }
 
     /** 重置帧看门狗（run 开始 / 自愈重启回来后必须调，否则拿旧基线会立刻误判"又卡死"） */
@@ -10941,6 +11414,9 @@ object MazeLoop {
         frameAdvanceAt = SystemClock.elapsedRealtime()
         frameLast = -1L
         frameSaidStale = false
+        battleActLast = -1L
+        battleActAt = 0L
+        battleActWarned = false
     }
 
     /** 心跳里附一句"游戏帧还在不在涨"——一眼区分"游戏真卡死"与"我们卡在逻辑上" */
@@ -11494,27 +11970,39 @@ object MazeLoop {
      * 直调不投坐标 ⇒ 不受入场动画/叠层影响；失败才走原来的 [dlgReadyToTap] + tap。
      *
      * @param readyXY 退回时**现取**的坐标；返回 null = 这一刻不该点（跳过重试）
+     * @param shell 这个壳的名字（`DialogCommonBig` 等）—— 用来记投递，
+     *   让通用单键路径的**重复投递闸门**（cs194）知道"这颗按钮刚被谁点过"
      * @return `true` = 已发出；`null` = 这一刻不该点
      */
     private suspend fun pathPressOrReady(
         input: InputBackend,
         pathKey: String,
         what: String,
+        shell: String,
         readyXY: suspend () -> Pair<Int, Int>?,
     ): TapCheck.PressOut? {
         val pr = runCatching { AgentApi.labPathPress(pathKey) }.getOrNull()
         val out = TapCheck.outcome(pr)
-        if (out == TapCheck.PressOut.DONE) return out
+        if (out == TapCheck.PressOut.DONE) {
+            // ★cs194：记一次投递（DONE = 确实投出去了）
+            noteDlgOneDelivery(shell, "")
+            return out
+        }
         val err = pr?.optString("err").orEmpty().ifEmpty { "无回包" }
         // ★2026-12-04：可能已投（投递超时/无回包）⇒ 不补坐标，只等页面判据
         if (out == TapCheck.PressOut.UNCERTAIN) {
+            // ★cs194：UNCERTAIN = 可能已经在游戏线程队列里 ⇒ 也算"投过了"，记一笔
+            noteDlgOneDelivery(shell, "")
             AppState.addLog("$what：路径直调结果不确定（$pathKey / $err）→ 不补坐标（可能已投）")
             return out
         }
         AppState.addLog("$what：路径直调失败（$pathKey / $err）→ 退回坐标点击")
         val xy = readyXY() ?: return null
-        return if (tap(input, xy.first, xy.second, what)) TapCheck.PressOut.DONE
-        else TapCheck.PressOut.NOT_SENT
+        return if (tap(input, xy.first, xy.second, what)) {
+            // ★cs194：坐标点击也是一次投递，同样记一笔
+            noteDlgOneDelivery(shell, "")
+            TapCheck.PressOut.DONE
+        } else TapCheck.PressOut.NOT_SENT
     }
     // ═══════════ 结束 ═══════════
 
@@ -11556,7 +12044,7 @@ object MazeLoop {
             probe = 5, retries = 3,
             // ★2026-11-19：直调优先（`ResultBig|OneButtonWhite`），失败退回"确认 + 坐标"
             pressFn = {
-                pathPressOrReady(input, "ResultBig|OneButtonWhite", "门票：关闭收到印记(Big)") {
+                pathPressOrReady(input, "ResultBig|OneButtonWhite", "门票：关闭收到印记(Big)", "DialogCommonBig") {
                     dlgReadyToTap("DialogCommonBig", bigXY)
                 }
             },
@@ -11614,7 +12102,7 @@ object MazeLoop {
             probe = 5, retries = 3,
             // ★2026-11-19：直调优先（`SelectConfirm|OneButtonWhite`），失败退回"确认 + 坐标"
             pressFn = {
-                pathPressOrReady(input, "SelectConfirm|OneButtonWhite", what) {
+                pathPressOrReady(input, "SelectConfirm|OneButtonWhite", what, "DialogCommonMiddle") {
                     dlgReadyToTap("DialogCommonMiddle", xy)
                 }
             },
@@ -11668,7 +12156,7 @@ object MazeLoop {
                 expect = emptySet(),        // 不关心下一层是谁，离开这一层就算过
                 probe = 5, retries = 3,
                 pressFn = {
-                    pathPressOrReady(input, key, "事件战：关闭 $shell") {
+                    pathPressOrReady(input, key, "事件战：关闭 $shell", shell) {
                         dlgReadyToTap(shell, xy)
                     }
                 },
@@ -11735,7 +12223,7 @@ object MazeLoop {
             probe = 5, retries = 3,
             // ★2026-11-19：直调优先（`ResultBig|OneButtonWhite`），失败退回"确认 + 坐标"
             pressFn = {
-                pathPressOrReady(input, "ResultBig|OneButtonWhite", "遗物：关闭收到遗物(Big)") {
+                pathPressOrReady(input, "ResultBig|OneButtonWhite", "遗物：关闭收到遗物(Big)", "DialogCommonBig") {
                     dlgReadyToTap("DialogCommonBig", xy)
                 }
             },
@@ -11825,6 +12313,62 @@ object MazeLoop {
         //   预览/迷宫结算）上的按钮由各自 handler 负责；在这里按"按钮名白名单"点会误触——
         //   实测进商店 0.4s 后把商店里的 `OneButtonBlue` 当弹窗点了 ⇒ 重复进店 ⇒ 205 回标题。
         val shellTop = top.removeSuffix("(Clone)")
+        // ★★cs197（用户 2026-12-08）：**结算之后按"玩家看到的页面"写死**，多一层保险 ——
+        //   3 屏 = 24 格奖励页 = `DialogCommonFullSize`（只由 [tapDialogTreasureBox] 认零件处理，
+        //        读不到就不执行，绝不退化成"点这层随便哪颗按钮"）；
+        //   4 屏 = 获得物品窗 = `DialogCommonBig`（走下面的单键直调）。
+        //   其它壳（演出壳/残留壳/下层页面）一律**不点**：宁可等下一轮，也不把手指落到别人身上。
+        if (labResultSeen && shellTop != "DialogCommonBig") {
+            if (settleTailMissTop != shellTop) {
+                settleTailMissTop = shellTop
+                AppState.addLog("… 结算后顶框是「$shellTop」（3 屏只认 FullSize、4 屏只认 Big）→ 不点")
+            }
+            return true
+        }
+        // ★★cs199（用户 2026-12-08）：**结算 4 屏（DialogCommonBig）也一律真实点击，禁止直调。**
+        //   依据：3 屏那次直调 `onClickCloseButton` 返回 ex=0x0 却不关页，还把 `isExecutedCloseAction`
+        //   置脏、按钮永久失效 ⇒ 直调在结算尾部这条链上是"半成功"，代价比点了没反应严重。
+        //   4 屏当年（没做直调时）一直是点坐标；今天实测它的 delegate 也抛 NRE（`onClickCenterButton`），
+        //   兜底① `CenterButtonCallback.Invoke` 虽然能关页，但那是"绕过游戏判定"的同类做法，不采用。
+        //   ⇒ 这里读出单键坐标（`labDlgOneButton(press=false)`，只读零副作用）后真实点。
+        if (labResultSeen) {
+            val ob4 = runCatching { AgentApi.labDlgOneButton(press = false) }.getOrNull()
+            if (ob4 != null && ob4.optBoolean("found")) {
+                val bx = ob4.optInt("x", -1)
+                val by = ob4.optInt("y", -1)
+                if (bx > 0 && by > 0 && ob4.optBoolean("onscreen")) {
+                    // ★cs200：4 屏 → top 也走 tapAndCheck。
+                    //   ★expect = **空串**（顶层没有对话框 = 回到地图），不是空集 ——
+                    //     阶段2 要等它真的回到 top，否则"4 屏退场了"就算成功。
+                    val ok4 = tapAndCheck(
+                        input, bx, by,
+                        "结算 4 屏「$shellTop」",
+                        from = setOf("DialogCommonBig"),
+                        expect = setOf(""),
+                        expectTimeoutMs = SETTLE_TAIL_EXPECT_MS,
+                        retries = BIG_LEAVE_RETRIES,
+                        probe = TBOX_PROBE,
+                        // ★2026-12-08 用户："注意这里不要有重读取" ⇒ 不用 xyAt，直接用上面读到的 (bx,by)
+                        probeState = { dlgProbe("DialogCommonBig") },
+                    )
+                    if (!ok4) {
+                        AppState.addLog(
+                            "[!] 结算 4 屏（顶框=$top）：点了 $BIG_LEAVE_RETRIES 次仍没回 top → 交回主循环",
+                        )
+                    }
+                    return true
+                }
+                if (settleBigTapN == 0) {
+                    settleBigTapN = 1
+                    AppState.addLog(
+                        "结算 4 屏（顶框=$top）：坐标没拿到（x=$bx y=$by " +
+                            "onscreen=${ob4.opt("onscreen")} active=${ob4.opt("active")}）→ 等下一轮",
+                    )
+                }
+                return true
+            }
+            return false
+        }
         if (shellTop.startsWith(PAGE_SHOP) || shellTop.startsWith(PAGE_LAB_SELECTION) ||
             shellTop.startsWith(PAGE_PARTY_EDIT) || shellTop.startsWith("DialogLabyrinthEvent") ||
             shellTop.startsWith(PAGE_QUEST_DETAIL) || shellTop.startsWith(PAGE_LAB_RESULT)
@@ -11847,6 +12391,174 @@ object MazeLoop {
                     AppState.addLog("弹窗已在收起（$cTop）→ 不再点")
                 }
                 return true
+            }
+        }
+        // ★★cs191：**delegate 驱动** —— agent 不再按「弹窗名 + baseParam 类型」猜该点哪个方法，
+        //   而是读**那颗按钮自己的 onClick delegate**（mTarget + mMethodName）→ 直调它绑的方法。
+        //   为什么更准：delegate 自带的 mTarget 就是**游戏自己绑这个按钮的那个实例**
+        //   （叠层时按类名搜出来的 dlg 可能是**别的层**的实例 ⇒ 点它不关玩家看到的那页，cs188 踩过）。
+        //   ★旧判定的教训：`ParamDialogMissionRewardAccept` **不是**结算页专属（普通事件奖励页也带它）
+        //   ⇒ cs189 连 Invoke 120 次、ex=0x0、页面不关 ⇒ 那条路径整体降级为**兜底**。
+        //   结算屏仍保留「轻量等待 + 投递计数」保险（见下）。
+        val oneShell = top.removeSuffix("(Clone)")
+        val settleReward = labResultSeen && oneShell == "DialogCommonBig"
+        if (oneShell == "DialogCommonBig" || oneShell == "DialogCommonMiddle" ||
+            oneShell == "DialogCommonFullSize" || oneShell == "DialogCommonSmall"
+        ) {
+            var settleWait = settleReward
+            // ★cs191：单键直调的**失败原因**（delegate 驱动为什么失败 + 兜底各自的原因）——
+            //   结算屏的 settleWait 块也要用它，所以声明在分支外。
+            var why = ""
+            // ★cs194：**重复投递闸门** —— 一两秒内又要投同一个壳 ⇒ 先延迟 + 复检，
+            //   确认上一次确实没生效才重投（用户 2026-12-08）。
+            var skipDirect = false
+            when (dlgOneDeliverGate(oneShell)) {
+                DlgOneGate.WAIT -> return true
+                DlgOneGate.FALLBACK -> skipDirect = true
+                DlgOneGate.PROCEED -> {}
+            }
+            val ob = if (skipDirect) null
+            else runCatching { AgentApi.labDlgOneButton(settle = settleReward) }.getOrNull()
+            if (skipDirect) {
+                // 同一颗按钮连投多次仍没生效 ⇒ 直接落回老路（下面的 settleWait 块也一并跳过）
+                settleWait = false
+            } else if (ob == null) {
+                if (settleWait) {
+                    if (settleOneWaitTop != top) { settleOneWaitTop = top; settleOneWaitN = 0 }
+                    settleOneWaitN++
+                    if (settleOneWaitN <= SETTLE_ONE_WAIT_MAX) {
+                        if (dlgOneMissTop != "$top|rpc") {
+                            dlgOneMissTop = "$top|rpc"
+                            AppState.addLog("… 对话框（顶框=$top）：结算单键没回包（超时/拥堵/agent 报错）→ 等下一轮")
+                        }
+                        return true
+                    }
+                    if (dlgOneMissTop != "$top|rpc-giveup") {
+                        dlgOneMissTop = "$top|rpc-giveup"
+                        AppState.addLog("[!] 对话框（顶框=$top）：结算单键连续 $settleOneWaitN 轮没回包 → 交给老路")
+                    }
+                    settleOneWaitN = 0
+                    settleWait = false
+                } else if (dlgOneMissTop != "$oneShell|rpc") {
+                    dlgOneMissTop = "$oneShell|rpc"
+                    AppState.addLog("… 对话框（顶框=$top）：单键直调调用没回包（超时/拥堵/agent 报错）→ 走老路")
+                }
+            } else if (ob.optBoolean("found")) {
+                // ★cs191：把「这颗单键按钮绑了哪个方法」自动记进 run 日志 ——
+                //   以后遇到新弹窗不用再人工探测绑定关系，日志里直接就有答案。
+                noteDlgDelegate(top, ob)
+                // ★cs191：没投递成功时的**失败原因**（原来只有 err，delegate 失败的原因全丢）：
+                //   delegateErr = delegate 驱动为什么失败（无方法名/无目标/调用抛异常）
+                //   delegateEx  = delegate 直调抛的托管异常指针
+                //   cbErr       = 兜底①（CenterButtonCallback.Invoke）失败原因
+                val why0 = buildString {
+                    append(ob.strOrEmpty("how").ifEmpty { "（未走通）" })
+                    if (ob.strOrEmpty("delegateErr").isNotEmpty()) {
+                        append("｜delegate 失败：").append(ob.strOrEmpty("delegateErr"))
+                    }
+                    if (ob.strOrEmpty("delegateEx").isNotEmpty()) {
+                        append("｜delegate ex=").append(ob.strOrEmpty("delegateEx"))
+                    }
+                    if (ob.strOrEmpty("cbErr").isNotEmpty()) {
+                        append("｜callback 失败：").append(ob.strOrEmpty("cbErr"))
+                    }
+                    if (ob.strOrEmpty("err").isNotEmpty()) {
+                        append("｜").append(ob.strOrEmpty("err"))
+                    }
+                }
+                why = why0
+                // ★★cs193：**必须用 strOrEmpty，不能用 optString** ——
+                //   Android 的 org.json 在字段值是 JSON null 时，optString 返回**字符串 "null"**（非空），
+                //   而 `via`/`how` 在 agent 端没赋值时就是 null ⇒ `optString("via").isNotEmpty()` 恒为 true
+                //   ⇒ 「没投递成功」被误判成「已投递」⇒ 兜底老路整条是死代码（2026-12-08 实机踩到）。
+                val delivered = ob.optBoolean("pressed") || ob.hasText("via")
+                if (delivered) {
+                    // ★cs194：记一次投递（供重复投递闸门用；按钮指针用来区分"换屏了"和"同一颗"）
+                    noteDlgOneDelivery(oneShell, ob.strOrEmpty("btnPtr"))
+                    // ★cs196：投出去了 ⇒ 「还没显示」的等待计数归零
+                    dlgOneActiveTop = null; dlgOneActiveN = 0
+                    if (settleReward) {
+                        // 结算屏：ex=0x0 只说明调用执行了，**不等于页面关了** ⇒ 同一颗按钮连续投递
+                        //   N 次仍没变就交老路（cs189 连 Invoke 120 次不关页的教训）。
+                        //   ★cs191：不再限定 how=="CenterButtonCallback.Invoke" —— delegate 驱动后
+                        //   结算屏走的是哪条路要等实机样本，索性对**所有**投递方式统一计数。
+                        //   sig 里带 btnPtr（按钮实例指针）：换了按钮实例 = 换了一屏 ⇒ 计数重置。
+                        val sig = "$top|${ob.strOrEmpty("btnPtr")}|${ob.strOrEmpty("how")}"
+                        if (settleOneDeliverSig != sig) { settleOneDeliverSig = sig; settleOneDeliverN = 0 }
+                        settleOneDeliverN++
+                        if (settleOneDeliverN <= SETTLE_ONE_DELIVER_MAX) {
+                            AppState.addLog(
+                                "对话框（顶框=$top）：「${ob.strOrEmpty("which")}」结算投递" +
+                                    "（${ob.strOrEmpty("how")}，ex=${ob.opt("ex")}，第 $settleOneDeliverN 次）",
+                            )
+                            return true
+                        }
+                        AppState.addLog(
+                            "[!] 对话框（顶框=$top）：结算投递连续 $settleOneDeliverN 次没关页 → 交给老路",
+                        )
+                        settleOneDeliverN = 0
+                        settleWait = false
+                        // 不 return ⇒ 落回下面的老路（dialog/坐标）
+                    } else {
+                        AppState.addLog(
+                            "对话框（顶框=$top）：「${ob.strOrEmpty("which")}」直接调用" +
+                                "（${ob.strOrEmpty("how")}，ex=${ob.opt("ex")}）",
+                        )
+                        return true
+                    }
+                }
+                // ★★cs196（用户 2026-12-08）：按钮**还没显示**（`active=false`，正在入场动画里）
+                //   ⇒ 按"未就绪"等下一轮，**不走老路**。
+                //   理由：① 这时候 `dialog()` 找到的坐标还在漂，点在别处的风险 > 收益；
+                //        ② 那条整树遍历和入场动画是并行跑的，去掉它**总时长不变**（实测 526ms + 540ms，
+                //           期间动画本来也没结束）。
+                //   只等 [DLG_ONE_ACTIVE_WAIT_MAX] 轮（≈2s）；连续这么多轮还不显示才认为页面异常、落老路。
+                if (!delivered && !settleReward && ob.opt("active") == false) {
+                    if (dlgOneActiveTop != top) { dlgOneActiveTop = top; dlgOneActiveN = 0 }
+                    dlgOneActiveN++
+                    if (dlgOneActiveN <= DLG_ONE_ACTIVE_WAIT_MAX) {
+                        if (dlgOneActiveN == 1) {
+                            AppState.addLog("… 对话框（顶框=$top）：单键还没显示（入场动画中）→ 等下一轮再投")
+                        }
+                        return true
+                    }
+                    if (dlgOneActiveN == DLG_ONE_ACTIVE_WAIT_MAX + 1) {
+                        AppState.addLog(
+                            "[!] 对话框（顶框=$top）：单键连续 $dlgOneActiveN 轮都没显示 → 交给老路",
+                        )
+                    }
+                    // 不 return ⇒ 落下去走老路
+                }
+                // ★cs191：非结算屏才在这里单独报"没走通"；结算屏由下面的 settleWait 块统一报
+                //   （避免同一件事打两行）。
+                if (!settleReward && dlgOneMissTop != "$top|$why") {
+                    dlgOneMissTop = "$top|$why"
+                    AppState.addLog(
+                        "… 对话框（顶框=$top）：单键直调没走通（active=${ob.opt("active")}，$why）→ 走老路",
+                    )
+                }
+            } else if (!settleReward && dlgOneMissTop != "$top|miss") {
+                dlgOneMissTop = "$top|miss"
+                AppState.addLog("… 对话框（顶框=$top）：没读到单键（${ob.strOrEmpty("err")}）→ 走老路")
+            }
+            if (settleWait) {
+                // 结算 3/4 屏不是上一屏点完就立刻出按钮：短暂未就绪只做轻量等待，绝不碰 dialog()/findTextIn。
+                // ★cs191：失败原因用上面算好的完整 `why`（含 delegate 失败原因），不是只有 err。
+                val whySettle = if (ob != null && ob.optBoolean("found")) why else (ob?.optString("err") ?: "no-rpc")
+                if (settleOneWaitTop != top) { settleOneWaitTop = top; settleOneWaitN = 0 }
+                settleOneWaitN++
+                if (settleOneWaitN <= SETTLE_ONE_WAIT_MAX) {
+                    if (dlgOneMissTop != "$top|$whySettle") {
+                        dlgOneMissTop = "$top|$whySettle"
+                        AppState.addLog("… 对话框（顶框=$top）：结算单键未就绪（$whySettle，第 $settleOneWaitN 轮）→ 等下一轮")
+                    }
+                    return true
+                }
+                if (dlgOneMissTop != "$top|giveup") {
+                    dlgOneMissTop = "$top|giveup"
+                    AppState.addLog("[!] 对话框（顶框=$top）：结算单键连续 $settleOneWaitN 轮未就绪 → 交给老路")
+                }
+                settleOneWaitN = 0
             }
         }
         // ★2026-10-20：弹窗按钮链接 [LabBtnStore] 跨局回喂（结算页那种大弹窗的 DialogArea 子树
@@ -12020,12 +12732,147 @@ object MazeLoop {
      *     本函数只负责找按钮，不再负责加速。
      * @return true = 点了
      */
+    /**
+     * 宝箱开封结果页（`PartsDialogLabyrinthTreasureBoxResult`）—— **字段直取「关闭」**，零遍历。
+     *
+     * 为什么单独一支、还要在 `dialog()` **之前**调用（cs185，2026-12-08）：
+     *  IL146I 现场这页的 `dialog(top)` 读死 ≥6s（`agent 调用超时：dialog（6000ms 没回包）`），
+     *  把单通道占死 ⇒ 紧跟的 `findTextIn` 也超时（6631ms）⇒ viewId 连续 3 次超时被判"疑似掉线"
+     *  ⇒ 重注入 ⇒ 本局归档 ABORT_EXIT。旧逻辑在 `tapDialogConfirm` 里先跑 `dialog()`，
+     *  所以只把直调放进 `tapDialogUnknown` 是**够不到**的（这轮实测就没触发）。
+     *  现在改成：认页用 dump 字段（`DialogCommonAbstract.partsDialog@0x120` →
+     *  `PartsDialogLabyrinthTreasureBoxResult.closeButton@0xA8`），一次几 ms，命中就直调。
+     *
+     * 分支：
+     *  · 点成 → true（等页面关）；
+     *  · 「关闭」延迟显示（found=true/pressed=false）→ 也算"已受理"，等下一轮；
+     *  · 直调多次"成功"却不关页（Execute ok≠生效）⇒ 退化成点它的投影坐标；
+     *  · `btnCls` 不是 `CustomUIButton`（偏移错）⇒ 不点（宁可卡住也不能乱点）。
+     *
+     * @return true = 这页确实是宝箱页（已点 / 等下一轮）；false = 不是这页，调用方照旧走老路
+     */
+    private suspend fun tapDialogTreasureBox(
+        input: InputBackend,
+        tag: String,
+        tries: MutableMap<String, Int>,
+        top: String,
+    ): Boolean {
+        // 不锁死壳名（FullSize/Big/Middle 都试）：agent 按 `partsDialog@0x120` 认零件，
+        // 认不出就 found=false 立刻返回，代价只是一次几 ms 的 RPC。
+        if (!top.startsWith("Dialog")) return false
+        val shellName3 = top.removeSuffix("(Clone)")
+        // ★cs197（用户 2026-12-08）：**结算之后的 3 屏只认 `DialogCommonFullSize`**（玩家看到的 24 格奖励页）。
+        //   壳名不是它就不认；是它但零件读不到 ⇒ 调用方那边按"不执行"处理（不点任何按钮）。
+        if (labResultSeen && top.removeSuffix("(Clone)") != "DialogCommonFullSize") return false
+        // ★★cs199（用户 2026-12-08）：**结算 3/4 屏一律真实点击，禁止直调**。
+        //   为什么（今天实机两个证据，都在 3 屏）：
+        //     ① `onClickCloseButton` 直调返回 `ex=0x0`（"成功"）却**不关页**；
+        //     ② 那一调把零件里的 `isExecutedCloseAction@0xB2` 置成 true ⇒ **这颗按钮永久失效**，
+        //        之后连真人 `input tap` 也点不动（页面只能靠 Hide/重开才消失）。
+        //   ⇒ 直调绕过了游戏自己的"现在能不能点"判定（isSkip / 演出是否完成），是"半成功"，
+        //     代价比"点了没反应"严重得多。
+        //   用户："这两个，在之前没做直调的时候一直是点击的。今天最后一次失效是前一个直调反射把窗口搞坏了。"
+        //   ⇒ 只读 `closeButton` 的**投影坐标**（`labTreasureBox(press=false)`），然后真实 `input.tap`。
+        val tb = runCatching { AgentApi.labTreasureBox(press = false) }.getOrNull() ?: return false
+        if (!tb.optBoolean("found")) {
+            // ★cs197：结算之后这层就是 3 屏（24 格奖励页）；**零件读不到就不执行**，只留一行日志等下一轮
+            if (labResultSeen && tries.getOrPut("$tag|tboxmiss", { 0 }) == 0) {
+                tries["$tag|tboxmiss"] = 1
+                AppState.addLog(
+                    "… 宝箱结算（顶框=$top）：零件读不到（${tb.strOrEmpty("err")}）→ 不执行，等下一轮",
+                )
+            }
+            return false
+        }
+        val cls = tb.optString("btnCls")
+        if (cls.isEmpty()) {
+            // 页面已认出但按钮槽还空（按钮/零件是分帧建出来的）⇒ 等下一轮，不往下走重活
+            if (tries.getOrPut("$tag|tboxnil", { 0 }) == 0) {
+                tries["$tag|tboxnil"] = 1
+                AppState.addLog(
+                    "宝箱结算（顶框=$top）：已认出页面但 closeButton 还读不到" +
+                        "（err=${tb.optString("err")}）→ 等下一轮",
+                )
+            }
+            return true
+        }
+        if (!cls.contains("CustomUIButton")) {
+            // 偏移写错时会读到别的东西 ⇒ 类型不对一律不点
+            if (tries.getOrPut("$tag|tboxbad", { 0 }) == 0) {
+                tries["$tag|tboxbad"] = 1
+                AppState.addLog(
+                    "[!] 宝箱结算（顶框=$top）：closeButton 类型不符" +
+                        "（btnCls=$cls，err=${tb.optString("err")}）→ 不点",
+                )
+            }
+            return false
+        }
+        val n = (tries.getOrPut("$tag|tbox", { 0 })) + 1
+        tries["$tag|tbox"] = n
+        // ★★cs200（用户 2026-12-08）：**3 屏 → 4 屏走 tapAndCheck**（真实点击 + 状态判定 + 重试）。
+        //   用户口径："真实点击的话，就有个点没点到的问题了。我建议还是使用 tapandcheck，
+        //   从 3 屏到 4 屏，从 4 屏到 top。同时，离开 2 屏后，到达 top 之前，点击屏幕中心的效果还要保留。"
+        //   ★expect = **4 屏**（`DialogCommonBig`），不是空集 —— 阶段2 要等它真的出现，
+        //     否则"3 屏退场了"就算成功，状态机会在空窗期继续往下走。
+        val executed = tb.opt("executed") == true
+        if (executed) {
+            // ★按钮已经被弄脏（`isExecutedCloseAction=true`）⇒ 这页点不动了，别再投，交给上层/自愈
+            if (tries.getOrPut("$tag|tboxdead", { 0 }) == 0) {
+                tries["$tag|tboxdead"] = 1
+                AppState.addLog(
+                    "[!] 宝箱结算（顶框=$top）：按钮已被标记 executed（点不动）→ 不再点，等上层处理",
+                )
+            }
+            return true
+        }
+        if (tb.optInt("x", -1) <= 0 || tb.optInt("y", -1) <= 0) {
+            // 坐标拿不到（零件还没建好 / 不在屏内）⇒ 等下一轮
+            if (tries.getOrPut("$tag|tboxnodim", { 0 }) == 0) {
+                tries["$tag|tboxnodim"] = 1
+                AppState.addLog(
+                    "宝箱结算（顶框=$top）：坐标没拿到（x=${tb.opt("x")} y=${tb.opt("y")} " +
+                        "onscreen=${tb.opt("onscreen")} active=${tb.opt("active")}）→ 等下一轮",
+                )
+            }
+            return true
+        }
+        // ★2026-12-08：一轮 8 次都失败过就别再来一轮 8 次 —— 同一颗点不动的按钮反复砸
+        //   只会制造"多点"噪音，也会把 `input tap` 的时间全耗掉。交给主循环的点中心/自愈。
+        if (tries.getOrPut("$tag|tboxgiveup", { 0 }) > 0) return true
+        val ok3 = tapAndCheck(
+            input,
+            tb.optInt("x"), tb.optInt("y"),
+            "宝箱结算「关闭」",
+            from = setOf(shellName3),
+            expect = setOf(settleNextShell4),   // ★3 屏 → 4 屏
+            expectTimeoutMs = SETTLE_TAIL_EXPECT_MS,
+            retries = TBOX_LEAVE_RETRIES,
+            probe = TBOX_PROBE,
+            // ★2026-12-08 用户："注意这里不要有重读取" ⇒ **不用 xyAt**
+            //   （它每点一次都要重跑一趟 `labTreasureBox`）。直接用上面已读到的坐标；
+            //   这页的「关闭」是固定位置（639,640），演出期间也没漂。
+            probeState = { dlgProbe(shellName3) },
+        )
+        if (!ok3) {
+            tries["$tag|tboxgiveup"] = 1
+            AppState.addLog(
+                "[!] 宝箱结算（顶框=$top）：点了 $TBOX_LEAVE_RETRIES 次仍没到「$settleNextShell4」" +
+                    " → 不再重复点，交回主循环（点中心/等演出）",
+            )
+        }
+        return true
+    }
+
     private suspend fun tapDialogUnknown(
         input: InputBackend,
         tag: String,
         tries: MutableMap<String, Int>,
         top: String,
     ): Boolean {
+        // ★★cs183/cs185（2026-12-07/08，issue IL146I「一直卡在宝箱结算画面」）：
+        //   宝箱页优先直调（见 [tapDialogTreasureBox]）。这里保留一次是兜底：正常路径已在
+        //   `dialog()` 之前就认出并处理了，走到这里多半是刚弹出来的同一页。
+        if (tapDialogTreasureBox(input, tag, tries, top)) return true
         // ★按钮来源（2026-10-16 **二次修**）：原来只问 `dialog()`（= `dialogButtonsSnapshot`，它只认
         //   `/^(One|Two|Three)Button(Left|Right|Center|White|Blue)?$/` 这套**严格名单**）⇒ 宝箱页那颗
         //   「确认」的名字不在名单里 ⇒ `named` 为空 ⇒ **静默 `return false`**（20:50 又空转 90s 就是这么来的，
@@ -12036,7 +12883,7 @@ object MazeLoop {
         val arr = AgentApi.findTextIn(wide, "dialog", 12, null)
         val raw = (0 until (arr?.length() ?: 0)).mapNotNull { i ->
             val o = arr?.optJSONObject(i) ?: return@mapNotNull null
-            o.takeIf { hasXY(it) && it.optString("name").isNotEmpty() }
+            o.takeIf { hasXY(it) && it.strOrEmpty("name").isNotEmpty() }
         }
         // ★★剔掉"标签子节点"（2026-10-17「宝箱开封结果」实测）：那页**只有一颗「确认」**，但候选里同时出现
         //   `OneButtonWhite` 和它的子节点 `OneButtonWhiteLabel` ⇒ 被判成"两颗 ⇒ 不猜" ✗ ⇒ 一直不点。

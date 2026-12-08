@@ -297,6 +297,42 @@ class ShopPlan(
     }
 
     /**
+     * ★分数上限用（2026-12-07）：从货架**所有可售件**反推折扣，取最小比例。
+     *
+     * 与 [discPercent] 的区别：后者只看第一个随机印记、且把 1200 当基准
+     * （遇到 1800 档随机印记、或印记已被买光时会算错）。
+     * 这里用每件**自己的基准价**（遗物取 `relic_rank.price`、印记取 `shop_items.base_price`），
+     * 不需要读阿尔法强化节点，也不需要知道持有哪个遗物 —— 折扣会直接体现在货架价上。
+     * 读不到任何可比件时退回 [discPercent]。
+     */
+    fun discPercentExact(sh: JSONObject): Int {
+        val itemsArr = sh.optJSONArray("items") ?: return discPercent(sh)
+        var minRatio = 1.0
+        var found = false
+        for (i in 0 until itemsArr.length()) {
+            val it = itemsArr.optJSONObject(i) ?: continue
+            if (Py.truthy(it.opt("isSold"))) continue
+            val rid = it.opt("rewardId")
+            val (kind, info) = shopItemKind(rid)
+            if (info == null) continue
+            if (!kind.endsWith("遗物") && kind != "随机印记") continue
+            val base = Py.num(info, "base_price")?.toDouble()
+                ?: Py.num(info, "price")?.toDouble() ?: continue
+            val p = Py.num(it, "price")?.toDouble() ?: continue
+            if (base <= 0.0 || p <= 0.0) continue
+            val r = p / base
+            // 定向印记/特殊件可能标 99999999，比例会离谱 ⇒ 只收 0.5~1.05 的正常区间
+            if (r in 0.5..1.05) {
+                minRatio = minOf(minRatio, r)
+                found = true
+            }
+        }
+        if (!found) return discPercent(sh)
+        val raw = Py.roundInt(minRatio * 100)
+        return ((raw / 5) * 5).coerceIn(60L, 100L).toInt()
+    }
+
+    /**
      * 本店**剩余可刷新次数**（2=刚进店、1=已刷 1 次、0=不能再刷）。
      *
      * 权威来源是**游戏自己**：agent 读 `get_resettableNum` → `labShop.resettable`（还剩几次可刷），

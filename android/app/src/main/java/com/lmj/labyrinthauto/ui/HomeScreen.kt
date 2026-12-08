@@ -129,6 +129,7 @@ import com.lmj.labyrinthauto.core.ExEquipRecord
 import com.lmj.labyrinthauto.core.ExEquipService
 import com.lmj.labyrinthauto.core.ExEquipStore
 import com.lmj.labyrinthauto.core.AppState
+import com.lmj.labyrinthauto.core.ControlServer
 import com.lmj.labyrinthauto.core.DiagPack
 import com.lmj.labyrinthauto.core.LogFile
 import com.lmj.labyrinthauto.core.UpdateChecker
@@ -151,6 +152,13 @@ import kotlinx.coroutines.withContext
 
 /** ★2026-11-13（用户）：全部用户反馈的列表（放在「日志与诊断包」标题旁，不在每条日志里） */
 private const val FEEDBACK_LIST_URL = "https://gitee.com/nioehwrs/labyrinth-auto-release/issues?q=is%3Aall"
+
+/**
+ * ★2026-12-08（用户）：**PC 连接**那块 UI 的开关。
+ * PC 端（labyrinth_monitor）还没做出来，先隐藏；等 PC 版可用后改成 `true` 就恢复，
+ * 底层 `ControlServer`（127.0.0.1:8799）照旧运行，不影响跑图。
+ */
+private const val SHOW_PC_LINK_UI = false
 
 /**
  * 助手的唯一界面（2026-10-17 重排 → 当天按用户意见分三页）。
@@ -1017,6 +1025,9 @@ private fun OtherTab(expUnlocked: Boolean) {
     //   `expUnlocked` 由首页层传下来（本函数没参数时 Compose 会跳过重组，读 prefs 也不会刷新）。
     var turbo by remember { mutableStateOf(RerollSettings.battleTurbo(ctx)) }
     var turboScale by remember { mutableStateOf(RerollSettings.battleTurboScale(ctx)) }
+    // ★PC 连接（2026-12-07）：默认开（只绑本机），关掉不监听
+    var controlOn by remember { mutableStateOf(RerollSettings.loadControlServerOn(ctx)) }
+    var controlPort by remember { mutableStateOf(RerollSettings.loadControlPort(ctx).toString()) }
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 64.dp),
@@ -1090,6 +1101,67 @@ private fun OtherTab(expUnlocked: Boolean) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SectionTitle("点击节奏")
                     TapProbeCard(ctx)
+                }
+            }
+        }
+        // ★PC 连接（2026-12-07）：本机只读接口，供 PC 端监控/分析（独立项目 labyrinth_monitor）。
+        //   关掉 = 不创建 socket；跑批行为与没有这个功能完全一致。
+        //   ★2026-12-08（用户）：**PC 端还没做出来，先隐藏这块 UI**；等 PC 版做完再打开
+        //   （把 [SHOW_PC_LINK_UI] 改回 true 即可）。底层接口照旧运行，只是界面上看不到。
+        if (SHOW_PC_LINK_UI) item {
+            Card(
+                Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SectionTitle("PC 连接")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("本机只读接口", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                if (controlOn) {
+                                    "监听 127.0.0.1:$controlPort，只在本机可达；PC 侧先 adb forward tcp:$controlPort tcp:8799 再访问。"
+                                } else {
+                                    "已关闭：不监听任何端口，跑批与没有该功能时完全一致。"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = controlOn,
+                            onCheckedChange = {
+                                controlOn = it
+                                RerollSettings.saveControlServerOn(ctx, it)
+                                ControlServer.stop()
+                                if (it) ControlServer.start(ctx, RerollSettings.loadControlPort(ctx))
+                            },
+                        )
+                    }
+                    if (controlOn) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = controlPort,
+                                onValueChange = { v ->
+                                    if (v.length <= 5 && v.all(Char::isDigit)) controlPort = v
+                                },
+                                label = { Text("端口") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            TextButton(
+                                enabled = controlPort.toIntOrNull()?.let { it in 1024..65535 } == true &&
+                                    controlPort.toIntOrNull() != ControlServer.port,
+                                onClick = {
+                                    val p = controlPort.toIntOrNull() ?: return@TextButton
+                                    RerollSettings.saveControlPort(ctx, p)
+                                    ControlServer.stop()
+                                    ControlServer.start(ctx, p)
+                                },
+                            ) { Text("重启") }
+                        }
+                    }
                 }
             }
         }
@@ -1279,6 +1351,8 @@ private fun ScoreChaseCard(context: Context) {
     var base by remember { mutableIntStateOf(RerollSettings.loadScoreChaseBase(context)) }
     var area3SOn by remember { mutableStateOf(RerollSettings.loadScoreChaseArea3SOn(context)) }
     var area3SMin by remember { mutableIntStateOf(RerollSettings.loadScoreChaseArea3SMin(context)) }
+    // ★2026-12-07（用户口径）：事件/商店结算后按"理论上限"撤退（默认关）
+    var ceilingOn by remember { mutableStateOf(RerollSettings.loadScoreChaseCeilingOn(context)) }
     // ★难度不在这里另设：直接用「刷开局」页选的那个难度（2026-11-01 用户）。
     //   实际运行时也是「基础值 × 该难度倍率」，两处各存一份只会打架。
     val diff = remember { RerollSettings.loadConfig(context).difficulty.coerceIn(1, 5) }
@@ -1405,6 +1479,29 @@ private fun ScoreChaseCard(context: Context) {
                                 RerollSettings.SCORE_S_STEP - 1,
                         )
                     }
+                }
+                HorizontalDivider(Modifier.padding(vertical = 2.dp))
+                // ── 子条件 1 子项（2026-12-07 用户口径）：事件/商店结算后按理论上限撤退 ──
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("事件/商店后按分数上限撤退", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            if (ceilingOn) {
+                                "结算完回到地图时算「当前 S + 后续最好情况」，低于 5 层目标分就撤退"
+                            } else {
+                                "已关闭：不按理论上限撤退"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = ceilingOn,
+                        onCheckedChange = {
+                            ceilingOn = it
+                            RerollSettings.saveScoreChaseCeilingOn(context, it)
+                        },
+                    )
                 }
                 HorizontalDivider(Modifier.padding(vertical = 2.dp))
                 // ── 子条件 2（2026-11-03 用户需求）：按「遇到的事件 + 结算结果」判撤退 ──

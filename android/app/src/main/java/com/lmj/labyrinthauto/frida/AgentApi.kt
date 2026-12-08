@@ -106,7 +106,11 @@ object AgentApi {
     /** 游戏 UI 相机的像素尺寸 `{w,h}` —— 我们坐标（WorldToScreenPoint）所在坐标系 */
     suspend fun screen(): JSONObject? = obj("screen", timeoutMs = T_FAST)
 
-    /** 游戏主循环心跳 `{frame,time,exists,err}`（看门狗：帧数不涨=游戏被冻住） */
+    /**
+     * 游戏主循环心跳 `{frame,time,ts,inBattle,resultEnable,gameState,act,dec,rest,srt,dt,exists,err}`。
+     * `frame` 不涨 = 渲染主循环冻住；战斗内 `act`（逻辑帧）不涨 = 战斗逻辑卡住。
+     * 每 1s 调一次，agent 侧只做轻量字段读，不扫描内存。
+     */
     suspend fun gameTick(): JSONObject? = obj("gameTick", timeoutMs = T_FAST)
 
     /**
@@ -299,6 +303,84 @@ object AgentApi {
     /** 地图上所有节点面板：**是数组** `[{blockId,blockType,panelState,x,y}]`（PC `lab_nodes` 1020 同款） */
     suspend fun labNodes(): JSONArray? = arr("labNodes", timeoutMs = T_SLOW)
     suspend fun labMap(): JSONObject? = obj("labMap", timeoutMs = T_SLOW)
+
+    /**
+     * ★2026-12-07（cs182 / 2026-12-08 cs184）：**本局迷宫币（alpha_rupee）**。
+     *
+     * 权威来源是 `UserData.AlphaRupee`（局内货币，服务器 `labyrinth/shop_buy` 的
+     * `after_currency_num` 回写）—— 不在 `LabyrinthTempData`/`LabyrinthStatus` 里，
+     * 但任何页面（地图/战斗/商店）都能读、且是定值不会抖。
+     * ⚠`UserData.LabyrinthCoin`（eCurrencyId 99015）是**迷宫币商店**的永久货币，不是这个。
+     *
+     * 兜底：地图页 `PartsLabyrinthMapMenu.coinLabel +0x38` 的文本 —— 它是**滚数字动画**，
+     * 商店关门 200ms 内会读到半截（实测 `5` / 真实 7925），所以只在权威值读不到时使用。
+     * 返回 `{ok, coin, how("UserData"|"HUD"), ud, alpha, laby, hud, hudRaw, raw, view, err}`；
+     * `hud` 只在站地图页时非空，用来交叉校验。
+     */
+    suspend fun labMapCoin(): JSONObject? = obj("labMapCoin", timeoutMs = T_FAST)
+
+    /** ★2026-12-08（cs184）：只读探针 —— `UserData.AlphaRupee` / `LabyrinthCoin` 两个候选值 */
+    suspend fun labLabyrinthCoin(): JSONObject? = obj("labLabyrinthCoin", timeoutMs = T_FAST)
+
+    /**
+     * ★2026-12-08（cs185）：**通用弹窗壳的「单键」字段直调**（`DialogCommonBig/Middle/FullSize/Small`）。
+     *
+     * `DialogCommonAbstract.fundationObject @0x118` → `oneButtonWhite @0x28` / `oneButtonBlue @0x38`
+     * （`DialogFundationObject`）—— 零遍历、不要坐标，替代 `dialog()` 的整树遍历（大页 1~6s）。
+     *
+     * ★★cs191（2026-12-08）：**改成 delegate 驱动** —— agent 不再按「弹窗名 + baseParam 类型」猜该点哪个方法，
+     * 而是读**那颗按钮自己的 onClick delegate**（`mTarget` + `mMethodName`）→ 直调它绑的方法。
+     * 回包新增 `delegate: {count, items:[{cls,method,target,targetPtr}]}`（**每次都回传**）、
+     * `btnPtr` / `delegateErr` / `cbErr`；`how` 会是 `delegate:<方法名>@<目标类>`。
+     *
+     * @param press false = 只读探测
+     * @param settle **仅作日志标记回传**（cs191 起不再决定点哪个方法）：标记"这是迷宫结算奖励页"。
+     *   旧的「按 paramCls==ParamDialogMissionRewardAccept 才允许 CenterButtonCallback.Invoke」判定已实测不可靠
+     *   （普通事件奖励页也带这个 paramCls ⇒ cs189 连续 Invoke 120 次不关页）⇒ 该路径降级为兜底。
+     */
+    suspend fun labDlgOneButton(press: Boolean = true, settle: Boolean = false): JSONObject? =
+        obj("labDlgOneButton", listOf(press, settle), timeoutMs = T_FAST)
+
+    /**
+     * ★cs196b（2026-12-08 用户实测）：**跳过"没初始化的空壳"** —— 打开后 agent 的"最上层对话框"
+     * 会忽略 `DialogCommon*` 且 `partsDialog@0x120 == null` 的层。
+     *
+     * 现象（结算后必踩）：游戏在「宝箱开封结果」真页之上留了一层没 Init 的 `DialogCommonBig`
+     * 空壳（`baseParam=null`、`partsDialog=null`、`onClickCenterButton`/`Hide()` 都 NRE，
+     * 但它是 active 的、按钮 collider 盖在真「确认」上）⇒ 按"最后一个 active Dialog*"取层会选中它，
+     * 直调打空、真实点击也被吃掉。
+     *
+     * ★只在**结算页之后**打开（前面几页从没出过这个问题），每局开始/结束时关掉。
+     */
+    suspend fun labDlgSkipHollow(on: Boolean): JSONObject? =
+        obj("labDlgSkipHollow", listOf(on), timeoutMs = T_FAST)
+
+    /**
+     * ★2026-12-07（cs182）：**本局阿尔法强化节点**（账号信息，服务器 `labyrinth_enhance_node_list`）。
+     *
+     * 客户端存在 `LabyrinthTempData.ReinforcementNodeList @+0xC8`（旁边 `+0xC0` 是强化点）。
+     * 用途：商店折扣（节点 21 → −25%）与战斗金币 +50%（节点 41）都依赖它，
+     * 必须在**进商店之前**就能算出来（上限要在 3 层检查点预测 4/5 层商店）。
+     * 返回 `{ok, points, nodes:[...], how, err}`。
+     */
+    suspend fun labEnhanceNodes(): JSONObject? = obj("labEnhanceNodes", timeoutMs = T_FAST)
+
+    /**
+     * ★2026-12-07（cs183，issue IL146I「一直卡在宝箱结算画面」）：**宝箱开封结果页的「关闭」直调**。
+     *
+     * 5 层 Boss 结算后弹出「宝箱开封结果」：顶框是 `DialogCommonFullSize`，但里面那颗「关闭」
+     * 既不在 `DialogArea` 的名字白名单里、`findTextIn` 也常读不到 ⇒ 旧逻辑一直不点，
+     * 最后 `findTextIn` 占死单通道 ⇒ 判掉线 ⇒ 反复重注入 ⇒ 本局作废。
+     *
+     * 走 dump 字段零遍历：`PartsDialogLabyrinthTreasureBoxResult.closeButton @0xA8`（CustomUIButton）。
+     * → closeButton 是**延迟显示**的（普通/稀有件延迟不同）⇒ 未 active 时返回
+     * `found=true, pressed=false`，调用方点屏幕中心等下一轮再试。
+     *
+     * @param press false = 只读探测（不点）。
+     * @return `{ok, found, pressed, active, btnCls, isSkip, executed, ex, err}`。
+     */
+    suspend fun labTreasureBox(press: Boolean = true): JSONObject? =
+        obj("labTreasureBox", listOf(press), timeoutMs = T_FAST)
 
     /**
      * ★★2026-11-20（用户）：**"真的在地图"判据** —— 地图上至少有一个「可前往」面板
@@ -1092,3 +1174,27 @@ object AgentApi {
         "findTextList" to listOf("Button", 5),
     )
 }
+
+/**
+ * ★★2026-12-08（cs193）：**安全取 JSON 字符串字段**。
+ *
+ * Android 的 `org.json` 有个坑：字段值是 JSON `null` 时，`JSONObject.optString(key)`
+ * 返回的是**字符串 `"null"`**（长度 4，非空）——不是空串。
+ * 于是 `optString("via").isNotEmpty()` 这种判据**恒为 true**，
+ * 会把"没投递成功"误判成"已投递"，让兜底老路永远走不到。
+ *
+ * ★这个坑在 `MazeLoop.tapDialogConfirm` 的 `delivered` 判据上真实发作过
+ * （2026-12-08 实机：delegate 驱动失败 + 老路 `ex=0x76378d2c9580` 抛异常，
+ *  却被记成「已投递」；以及 `DialogCommonFullSize` 连续 9 次「本次走 null」）。
+ *
+ * @param def 字段缺失时的默认值
+ * @return 字段值；JSON null / 缺失 / 字面量 "null" 一律返回 [def]（默认空串）
+ */
+fun JSONObject.strOrEmpty(key: String, def: String = ""): String {
+    if (!has(key) || isNull(key)) return def
+    val v = optString(key, def)
+    return if (v == "null") def else v
+}
+
+/** ★cs193：安全取 JSON 字符串字段并判非空（见 [strOrEmpty]） */
+fun JSONObject.hasText(key: String): Boolean = strOrEmpty(key).isNotEmpty()
